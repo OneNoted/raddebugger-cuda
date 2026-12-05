@@ -14,6 +14,12 @@ arch_rdi_from_reg_code_table_from_arch(Arch arch)
       result = rdi_reg_code_from_x64_table;
     }break;
 #endif
+#if defined(CUDA_H)
+    case Arch_cuda:
+    {
+      result = rdi_reg_code_from_cuda_table;
+    }break;
+#endif
   }
   return result;
 }

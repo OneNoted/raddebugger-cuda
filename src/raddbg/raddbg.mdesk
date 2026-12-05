@@ -35,6 +35,7 @@ RD_WatchTabFastPathTable:
   {WatchPins       "Watch Pins"        watch_pins        1                 Pin                   "Displays, and allows editing of, the list of all watch pins."}
   {DebugInfos      "Debug Info"        debug_infos       1                 Module                "Displays, and allows editing of, the list of all debug info files that the debugger has loaded."}
   {Threads         "Threads"           threads           1                 Threads               "Displays the list of all threads in all processes to which the debugger is attached."}
+  {GpuThreads      "GPU Threads"       gpu_threads       1                 Threads               "Displays every thread which is on a GPU, grouped by kernel and by code location."}
   {Processes       "Processes"         processes         1                 Scheduler             "Displays the list of all processes to which the debugger is attached."}
   {Servers         "Servers"           servers           1                 Machine               "Displays the list of all servers to which the debugger is connected."}
   {Modules         "Modules"           modules           1                 Module                "Displays the list of all modules in all processes to which the debugger is attached."}
@@ -48,8 +49,10 @@ RD_ViewTabFastPathTable:
   {Output          "Output"            output      text            "query:output"    List                  }
   {Text            "Text"              text        text            ""                FileOutline           }
   {Disasm          "Disassembly"       disasm      disasm          ""                Glasses               }
+  {Ptx             "PTX"               ptx         ptx             ""                Glasses               }
   {Memory          "Memory"            memory      memory          ""                Grid                  }
   {Bitmap          "Bitmap"            bitmap      bitmap          ""                Bitmap                }
+  {GpuMap          "GPU Map"           gpu_map     gpu_map         ""                Grid                  }
   {Color           "Color"             color       color           ""                Palette               }
   {Geo3D           "Geometry (3D)"     geo3d       geo3d           ""                Cube                  }
 }
@@ -692,6 +695,18 @@ RD_VocabTable:
     ```
   }
   
+  //- jj: @schema ptx
+  {
+    ptx, 1,
+    ```
+      @inherit(tab) x:
+    {
+      @no_callee_helper @default(1) @description("Controls whether or not line numbers are shown.")
+        'show_line_numbers': bool,
+    }
+    ```
+  }
+  
   //- rjf: @schema memory
   {
     memory, 1,
@@ -770,6 +785,18 @@ RD_VocabTable:
       'yaw': @range[0, 1] f32,
       'pitch': @range[-0.5, 0] f32,
       'zoom': @range[0, 100] f32,
+    }
+    ```
+  }
+  
+  //- jj: @schema gpu_map
+  {
+    gpu_map, 1,
+    ```
+      @inherit(tab) x:
+    {
+      @description("An expression to evaluate in every thread of the selected GPU thread's block. If empty, every thread on every GPU is shown, by code location.")
+        'expression': expr_string,
     }
     ```
   }

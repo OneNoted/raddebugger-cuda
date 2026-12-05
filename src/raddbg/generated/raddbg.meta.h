@@ -82,6 +82,7 @@ RD_CmdKind_StepIntoLine,
 RD_CmdKind_StepOverLine,
 RD_CmdKind_StepOut,
 RD_CmdKind_StepToExit,
+RD_CmdKind_FocusGpuThread,
 RD_CmdKind_Halt,
 RD_CmdKind_SoftHaltRefresh,
 RD_CmdKind_SetThreadIP,
@@ -322,6 +323,7 @@ RD_CmdKind_OpenBreakpoints,
 RD_CmdKind_OpenWatchPins,
 RD_CmdKind_OpenDebugInfos,
 RD_CmdKind_OpenThreads,
+RD_CmdKind_OpenGpuThreads,
 RD_CmdKind_OpenProcesses,
 RD_CmdKind_OpenServers,
 RD_CmdKind_OpenModules,
@@ -330,8 +332,10 @@ RD_CmdKind_OpenTypeViews,
 RD_CmdKind_OpenOutput,
 RD_CmdKind_OpenText,
 RD_CmdKind_OpenDisasm,
+RD_CmdKind_OpenPtx,
 RD_CmdKind_OpenMemory,
 RD_CmdKind_OpenBitmap,
+RD_CmdKind_OpenGpuMap,
 RD_CmdKind_OpenColor,
 RD_CmdKind_OpenGeo3D,
 RD_CmdKind_COUNT,
@@ -564,6 +568,7 @@ X(breakpoints) \
 X(watch_pins) \
 X(debug_infos) \
 X(threads) \
+X(gpu_threads) \
 X(processes) \
 X(servers) \
 X(modules) \
@@ -572,8 +577,10 @@ X(type_views) \
 Y(output, text, "query:output")\
 Y(text, text, "")\
 Y(disasm, disasm, "")\
+Y(ptx, ptx, "")\
 Y(memory, memory, "")\
 Y(bitmap, bitmap, "")\
+Y(gpu_map, gpu_map, "")\
 Y(color, color, "")\
 Y(geo3d, geo3d, "")\
 Z(getting_started)\
@@ -636,10 +643,10 @@ Z(getting_started)\
 .wm_event = rd_regs()->wm_event,\
 
 C_LINKAGE_BEGIN
-extern String8 rd_tab_fast_path_view_name_table[25];
-extern String8 rd_tab_fast_path_query_name_table[25];
-extern RD_VocabInfo rd_vocab_info_table[379];
-extern RD_NameSchemaInfo rd_name_schema_info_table[39];
+extern String8 rd_tab_fast_path_view_name_table[28];
+extern String8 rd_tab_fast_path_query_name_table[28];
+extern RD_VocabInfo rd_vocab_info_table[383];
+extern RD_NameSchemaInfo rd_name_schema_info_table[41];
 extern String8 rd_reg_slot_code_name_table[56];
 extern Rng1U64 rd_reg_slot_range_table[56];
 extern String8 rd_binding_version_remap_old_name_table[9];

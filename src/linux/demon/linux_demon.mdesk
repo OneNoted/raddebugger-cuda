@@ -35,3 +35,75 @@ LNX_DMN_ProbeTable:
   `{0}`,
   @expand(LNX_DMN_ProbeTable row) `str8_lit_comp("$(row.string)")`
 }
+
+@xlist LNX_DMN_CudaDriverVar_XList:
+{
+  `InitiateDebuggerAttachProcedureFd, 0`
+  `ResumeForAttachDetach, 0`
+  `IpcFlag, 1`
+  `ApiClientPid, pid`
+  `RpcEnabled, 1`
+  `ApiClientRevision, CUDBG_API_VERSION_REVISION`
+  `SessionId, lnx_dmn_cuda_state->session_id`
+  `EnableLaunchBlocking, 0`
+  `DebuggerCapabilities, CUDBG_DEBUGGER_CAPABILITY_SUSPEND_EVENTS|CUDBG_DEBUGGER_CAPABILITY_REPORT_EXCEPTIONS_IN_EXITED_WARPS|CUDBG_DEBUGGER_CAPABILITY_NO_CONTEXT_PUSH_POP_EVENTS|CUDBG_DEBUGGER_CAPABILITY_FLUSH_PRINTF_ON_SUSPEND`
+  `ReportDriverApiErrorFlags, CUDBG_REPORT_DRIVER_API_ERROR_FLAGS_SUPPRESS_NOT_READY`
+}
+
+@table(name endpoints) LNX_DMN_CudaPipeTable:
+{
+  {Request  "1000.999"}
+  {Response "999.1000"}
+  {Callback "1001.1002"}
+}
+@enum LNX_DMN_CudaPipe: { @expand(LNX_DMN_CudaPipeTable p) `$(p.name)` COUNT }
+@data(String8) lnx_dmn_cuda_pipe_names: { @expand(LNX_DMN_CudaPipeTable p) `str8_lit_comp("pipe.$(p.endpoints)")` }
+
+@xlist LNX_DMN_CudaCall_XList:
+{
+  `initialize, (void), Parts(str8_array(((U32[]){CUDBG_API_VERSION_MAJOR, CUDBG_API_VERSION_MINOR, CUDBG_API_VERSION_REVISION}), 3)), Parts(str8_struct(&(U32[3]){0}))`
+  `finalize, (void), Parts(), Parts()`
+  `getNumDevices, (U32 *n), Parts(), Parts(str8_struct(n))`
+  `getNumSMs, (U32 dev, U32 *n), Parts(In(dev)), Parts(str8_struct(n))`
+  `getNumWarps, (U32 dev, U32 *n), Parts(In(dev)), Parts(str8_struct(n))`
+  `getNumLanes, (U32 dev, U32 *n), Parts(In(dev)), Parts(str8_struct(n))`
+  `getNumRegisters, (U32 dev, U32 *n), Parts(In(dev)), Parts(str8_struct(n))`
+  `getNumPredicates, (U32 dev, U32 *n), Parts(In(dev)), Parts(str8_struct(n))`
+  `getDeviceInfoSizes, (U32 dev, CUDBGDeviceInfoSizes *sizes), Parts(In(dev)), Parts(str8_struct(sizes))`
+  `getDeviceInfo, (U32 dev, CUDBGDeviceInfoQueryType_t type, void *buf, U32 size, U32 *length), Parts(In(dev), In(type), In(size)), Parts(str8_struct(length), str8(buf, size))`
+  `getGridInfo, (U32 dev, U64 grid_id, CUDBGGridInfo *info), Parts(In(dev), In(grid_id)), Parts(str8_struct(info))`
+  `getNextEvent, (CUDBGEventQueueType queue, CUDBGEvent *event), Parts(In(queue)), Parts(str8_struct(event))`
+  `acknowledgeSyncEvents, (void), Parts(), Parts()`
+  `getElfImageByHandle, (U32 dev, U64 handle, CUDBGElfImageType type, void *buf, U64 size), Parts(In(dev), In(handle), In(type), In(size)), Parts(str8(buf, size))`
+  `suspendAllDevices, (U32 non_blocking), Parts(In(non_blocking)), Parts()`
+  `resumeAllDevices, (void), Parts(), Parts()`
+  `singleStepWarp, (Warp, U32 lane_hint, U32 steps, U32 flags, U64 *mask), Parts(InWarp, In(lane_hint), In(steps), In(flags)), Parts(str8_struct(mask))`
+  `resumeWarpsUntilPC, (U32 dev, U32 sm, U64 mask, U64 pc, U32 flags), Parts(In(dev), In(sm), In(mask), In(pc), In(flags)), Parts()`
+  `insertBreakpoint, (U32 dev, U64 addr, U64 *handle), Parts(In(dev), In(addr)), Parts(str8_struct(handle))`
+  `removeBreakpoint, (U64 handle), Parts(In(handle)), Parts()`
+  `readWarpState, (Warp, CUDBGWarpState *state), Parts(InWarp), Parts(str8_struct(state))`
+  `readWarpResources, (Warp, CUDBGWarpResources *resources), Parts(InWarp), Parts(str8_struct(resources))`
+  `readValidWarps, (U32 dev, U32 sm, U64 *mask), Parts(In(dev), In(sm)), Parts(str8_struct(mask))`
+  `readBrokenWarps, (U32 dev, U32 sm, U64 *mask), Parts(In(dev), In(sm)), Parts(str8_struct(mask))`
+  `getWarpHitBreakpoint, (Warp, U64 *handle), Parts(InWarp), Parts(str8_struct(handle))`
+  `readRegister, (Lane, U32 reg, U32 *val), Parts(InLane, In(reg)), Parts(str8_struct(val))`
+  `readRegisterRange60, (Lane, U32 first, U32 n, U32 *regs), Parts(InLane, In(first), In(n)), Parts(str8_array(regs, n))`
+  `readPredicates, (Lane, U32 n, U32 *preds), Parts(InLane, In(n)), Parts(str8_array(preds, n))`
+  `readCCRegister, (Lane, U32 *val), Parts(InLane), Parts(str8_struct(val))`
+  `readAllVirtualReturnAddresses, (Lane, U64 *addrs, U32 n, U32 *depth, U32 *sys_depth), Parts(InLane, In(n)), Parts(str8_struct(depth), str8_struct(sys_depth), str8_array(addrs, n))`
+  `readDeviceExceptionState, (U32 dev, U64 *mask, U32 n), Parts(In(dev), In(n)), Parts(str8_array(mask, n))`
+  `readSmException, (U32 dev, U32 sm, CUDBGException_t *exception, U64 *pc, bool *valid), Parts(In(dev), In(sm)), Parts(str8_struct(exception), str8_struct(pc), str8_struct(valid))`
+  `readGlobalMemory, (U64 addr, void *buf, U32 size), Parts(In(addr), In(size)), Parts(str8(buf, size))`
+  `readParamMemory, (Warp, U64 addr, void *buf, U32 size), Parts(InWarp, In(addr), In(size)), Parts(str8(buf, size))`
+  `readLocalMemory, (Lane, U64 addr, void *buf, U32 size), Parts(InLane, In(addr), In(size)), Parts(str8(buf, size))`
+  `readSharedMemory, (Warp, U64 addr, void *buf, U32 size), Parts(InWarp, In(addr), In(size)), Parts(str8(buf, size))`
+  `writeRegister, (Lane, U32 reg, U32 val), Parts(InLane, In(reg), In(val)), Parts()`
+  `writePredicates, (Lane, U32 n, const U32 *preds), Parts(InLane, In(n), str8_array(preds, n)), Parts()`
+  `writeCCRegister, (Lane, U32 val), Parts(InLane, In(val)), Parts()`
+  `writeGlobalMemory, (U64 addr, const void *buf, U32 size), Parts(In(addr), In(size), str8((U8 *)buf, size)), Parts()`
+  `writeParamMemory, (Warp, U64 addr, const void *buf, U32 size), Parts(InWarp, In(addr), In(size), str8((U8 *)buf, size)), Parts()`
+  `writeLocalMemory, (Lane, U64 addr, const void *buf, U32 size), Parts(InLane, In(addr), In(size), str8((U8 *)buf, size)), Parts()`
+  `writeSharedMemory, (Warp, U64 addr, const void *buf, U32 size), Parts(InWarp, In(addr), In(size), str8((U8 *)buf, size)), Parts()`
+  `clearAttachState, (void), Parts(), Parts()`
+  `requestCleanupOnDetach, (U32 flag), Parts(In(flag)), Parts()`
+}

@@ -87,6 +87,7 @@ struct D2R_UnitDedupedTagMap
   X(decl,            Declaration)    \
   X(abstract_origin, AbstractOrigin) \
   X(specification,   Specification)  \
+  X(addrclass,       AddressClass)   \
   // end of list
 
 typedef enum D2R_CommonAttrib
@@ -142,6 +143,17 @@ struct D2R_ConvertParams
 
 internal int d2r_tree_hash_is_less_than(D2R_TreeHash *a, D2R_TreeHash *b);
 internal int d2r_unique_tag_node_is_less_than(D2R_UniqueTagNode **l, D2R_UniqueTagNode **r);
+
+//- jj: form value helpers
+internal String8 d2r_expr_from_form_val(DW_Raw *raw, DW2_FormVal *form_val);
+
+////////////////////////////////
+//~ jj: CUDA Device Location Helpers
+
+#if defined(CUDA_H)
+internal void d2r_cuda_bytecode_push_reg_read(Arena *arena, RDIM_EvalBytecode *bytecode, U32 regno, U32 byte_size);
+internal RDIM_Location d2r_cuda_location_from_segment_offset(Arena *arena, RDI_RegCode base_reg_code, U64 off);
+#endif
 
 ////////////////////////////////
 //~ rjf: Main Conversion Entry Point (New)

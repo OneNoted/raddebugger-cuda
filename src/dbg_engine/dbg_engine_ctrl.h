@@ -515,6 +515,10 @@ struct D_CtrlState
   D_ModuleReqCacheNode **module_req_cache_slots;
   String8List msg_user_bp_touched_files;
   String8List msg_user_bp_touched_symbols;
+  
+  // jj: ctrl thread register aliasing (register reads of the thread -> register block at the address, in its process)
+  D_Entity *ctrl_thread_reg_alias_thread;
+  U64 ctrl_thread_reg_alias_vaddr;
 };
 
 ////////////////////////////////
@@ -786,6 +790,9 @@ internal B32 d_ctrl_eval_space_read(E_Space space, void *out, E_SpaceRangeInfo *
 internal D_EvalScope *d_ctrl_thread__eval_scope_begin(Arena *arena, D_BreakpointList *user_bps, D_Entity *thread);
 internal void d_ctrl_thread__eval_scope_end(D_EvalScope *scope);
 
+//- jj: gpu breakpoint conditions
+internal B32 d_ctrl_thread__gpu_bp_conditions_pass(D_BreakpointList *user_bps, D_Entity *thread, U64 vaddr, String8List conditions, U64 *regs_vaddr_out);
+
 //- rjf: server connection lookups
 internal D_Handle d_ctrl_thread__handle_from_addr_or_connect(String8 addr);
 internal D_ServerState *d_server_state_from_id(D_ServerID id);
@@ -810,6 +817,7 @@ internal void d_ctrl_thread__kill_all(DMN_CtrlCtx *ctrl_ctx, D_Msg *msg);
 internal void d_ctrl_thread__detach(DMN_CtrlCtx *ctrl_ctx, D_Msg *msg);
 internal void d_ctrl_thread__run(DMN_CtrlCtx *ctrl_ctx, D_Msg *msg);
 internal void d_ctrl_thread__single_step(DMN_CtrlCtx *ctrl_ctx, D_Msg *msg);
+internal void d_ctrl_thread__focus_gpu_thread(DMN_CtrlCtx *ctrl_ctx, D_Msg *msg);
 
 ////////////////////////////////
 //~ rjf: Process Memory Artifact Cache Hooks / Lookups

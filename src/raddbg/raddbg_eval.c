@@ -1796,6 +1796,268 @@ E_TYPE_EXPAND_RANGE_FUNCTION_DEF(unattached_processes)
 }
 
 ////////////////////////////////
+//~ jj: `gpu_threads` Type Hooks
+//
+// NOTE(jj): three levels of rows: kernels, the code locations of a kernel's
+// threads, & the threads at a location. a row *is* the address of its record in
+// the device state tables (cuda/cuda.h), so only visible rows are ever read.
+
+typedef struct RD_GpuRowRange RD_GpuRowRange;
+struct RD_GpuRowRange
+{
+  D_Entity *process;
+  U64 base_vaddr;
+  U64 stride;
+  U64 count;
+};
+
+typedef struct RD_GpuThreadsAccel RD_GpuThreadsAccel;
+struct RD_GpuThreadsAccel
+{
+  RD_GpuRowRange *row_ranges;
+  U64 row_ranges_count;
+  U64 rows_count;
+};
+
+E_TYPE_ACCESS_FUNCTION_DEF(gpu_threads)
+{
+  E_IRTreeAndType result = {&e_irnode_nil};
+  if(expr->kind == E_ExprKind_MemberAccess)
+  {
+    // jj: extract process / record address from access string
+    String8 rhs_name = expr->first->next->string;
+    D_Entity *process = d_entity_from_handle(d_handle_from_string(rhs_name));
+    U64 record_vaddr = u64_from_str8(str8_skip(rhs_name, str8_find_needle_reverse(rhs_name, 0, str8_lit("$"), 0)), 16);
+    
+    // jj: build evaluation for this record
+    CUDA_SegAddr seg_addr = {0};
+    if(process != &d_entity_nil && cuda_seg_addr_unpack(record_vaddr, &seg_addr) && seg_addr.kind == CUDA_SegKind_Info)
+    {
+      E_TypeKey row_type_key = zero_struct;
+      switch(seg_addr.slot)
+      {
+        default:{}break;
+        case CUDA_InfoTable_Kernels:
+        case CUDA_InfoTable_Groups:
+        {
+          row_type_key = e_type_key_cons(.kind = E_TypeKind_Set,
+                                         .name = (seg_addr.slot == CUDA_InfoTable_Kernels) ? str8_lit("gpu_kernel") : str8_lit("gpu_location"),
+                                         .flags = E_TypeFlag_StubSingleLineExpansion,
+                                         .expand =
+                                         {
+                                           .info  = E_TYPE_EXPAND_INFO_FUNCTION_NAME(gpu_threads),
+                                           .range = E_TYPE_EXPAND_RANGE_FUNCTION_NAME(gpu_threads)
+                                         });
+        }break;
+        case CUDA_InfoTable_Threads:
+        {
+          row_type_key = e_type_key_cons(.kind = E_TypeKind_U128, .name = str8_lit("gpu_thread"));
+        }break;
+      }
+      E_IRNode *value_irnode = e_push_irnode(arena, RDI_EvalOp_ConstU128);
+      value_irnode->value.u128.u64[0] = record_vaddr;
+      E_Space space = rd_eval_space_from_ctrl_entity(process, RD_EvalSpaceKind_MetaGpuThreads);
+      result.root = e_irtree_set_space(arena, space, value_irnode);
+      result.type_key = row_type_key;
+      result.mode = E_Mode_Value;
+    }
+  }
+  return result;
+}
+
+E_TYPE_EXPAND_INFO_FUNCTION_DEF(gpu_threads)
+{
+  E_TypeExpandInfo info = {0};
+  RD_GpuThreadsAccel *accel = push_array(arena, RD_GpuThreadsAccel, 1);
+  
+  //- jj: kernel row -> its locations; location row -> its threads
+  if(eval.space.kind == RD_EvalSpaceKind_MetaGpuThreads)
+  {
+    D_Entity *process = rd_ctrl_entity_from_eval_space(eval.space);
+    U64 record_vaddr = eval.value.u128.u64[0];
+    CUDA_SegAddr seg_addr = {0};
+    cuda_seg_addr_unpack(record_vaddr, &seg_addr);
+    RD_GpuRowRange *row_range = push_array(arena, RD_GpuRowRange, 1);
+    row_range->process = process;
+    switch(seg_addr.slot)
+    {
+      default:{}break;
+      case CUDA_InfoTable_Kernels:
+      {
+        CUDA_InfoKernel kernel = {0};
+        rd_gpu_info_read_struct(process, record_vaddr, &kernel);
+        row_range->base_vaddr = cuda_info_addr_make(CUDA_InfoTable_Groups, kernel.first_group_idx*sizeof(CUDA_InfoGroup));
+        row_range->stride     = sizeof(CUDA_InfoGroup);
+        row_range->count      = kernel.group_count;
+      }break;
+      case CUDA_InfoTable_Groups:
+      {
+        CUDA_InfoGroup group = {0};
+        rd_gpu_info_read_struct(process, record_vaddr, &group);
+        row_range->base_vaddr = cuda_info_addr_make(CUDA_InfoTable_Threads, group.first_thread_idx*sizeof(CUDA_InfoThread));
+        row_range->stride     = sizeof(CUDA_InfoThread);
+        row_range->count      = group.thread_count;
+      }break;
+    }
+    accel->row_ranges       = row_range;
+    accel->row_ranges_count = 1;
+    accel->rows_count       = row_range->count;
+  }
+  
+  //- jj: filtered root -> every kernel, location, & thread whose row matches
+  // NOTE(jj): the only thread rows tried are those which the filter's numbers name (block index, then maybe thread index): two binary searches per location
+  else if(filter.size != 0)
+  {
+    Temp scratch = scratch_begin(&arena, 1);
+    
+    // jj: filter -> coordinates
+    U32 coords[6] = {0};
+    U64 coords_count = 0;
+    B32 in_number = 0;
+    for EachIndex(idx, filter.size)
+    {
+      B32 is_digit = char_is_digit(filter.str[idx], 10);
+      coords_count += (is_digit && !in_number);
+      if(is_digit && coords_count <= ArrayCount(coords))
+      {
+        coords[coords_count-1] = coords[coords_count-1]*10 + (filter.str[idx] - '0');
+      }
+      in_number = is_digit;
+    }
+    
+    // jj: count candidates: each kernel, each location, & one thread per location
+    D_EntityArray processes = d_entity_array_from_kind(D_EntityKind_Process);
+    CUDA_InfoHeader *headers = push_array(scratch.arena, CUDA_InfoHeader, processes.count);
+    U64 candidates_count = 0;
+    for EachIndex(idx, processes.count)
+    {
+      headers[idx] = rd_gpu_info_header_from_process(processes.v[idx]);
+      candidates_count += headers[idx].is_suspended ? headers[idx].kernel_count + headers[idx].group_count*2 : 0;
+    }
+    
+    // jj: candidates -> rows
+    accel->row_ranges = push_array(arena, RD_GpuRowRange, candidates_count);
+    for EachIndex(process_idx, processes.count)
+    {
+      D_Entity *process = processes.v[process_idx];
+      U64 kernels_count = headers[process_idx].is_suspended ? headers[process_idx].kernel_count : 0;
+      U64 groups_count = headers[process_idx].is_suspended ? headers[process_idx].group_count : 0;
+      for EachIndex(candidate_idx, kernels_count + groups_count*2)
+      {
+        U64 record_vaddr = 0;
+        U64 records_count = 1;
+        if(candidate_idx < kernels_count)
+        {
+          record_vaddr = cuda_info_addr_make(CUDA_InfoTable_Kernels, candidate_idx*sizeof(CUDA_InfoKernel));
+        }
+        else if(candidate_idx < kernels_count + groups_count)
+        {
+          record_vaddr = cuda_info_addr_make(CUDA_InfoTable_Groups, (candidate_idx - kernels_count)*sizeof(CUDA_InfoGroup));
+        }
+        
+        // jj: location's thread at the coordinates
+        else
+        {
+          CUDA_InfoGroup group = {0};
+          CUDA_InfoKernel kernel = {0};
+          rd_gpu_info_read_struct(process, cuda_info_addr_make(CUDA_InfoTable_Groups, (candidate_idx - kernels_count - groups_count)*sizeof(CUDA_InfoGroup)), &group);
+          rd_gpu_info_read_struct(process, cuda_info_addr_make(CUDA_InfoTable_Kernels, group.kernel_idx*sizeof(CUDA_InfoKernel)), &kernel);
+          U64 grid_dim_count = rd_gpu_dim_count_from_extent(kernel.grid_dim);
+          U64 block_dim_count = rd_gpu_dim_count_from_extent(kernel.block_dim);
+          CUDA_Dim3 block_idx = {0};
+          CUDA_Dim3 thread_idx = {0};
+          MemoryCopy(&block_idx, coords, sizeof(U32)*grid_dim_count);
+          MemoryCopy(&thread_idx, coords + grid_dim_count, sizeof(U32)*block_dim_count);
+          B32 has_thread_idx = (coords_count == grid_dim_count + block_dim_count);
+          B32 has_block_idx_only = (coords_count == grid_dim_count && str8_find_needle(filter, 0, str8_lit("thread"), StringMatchFlag_CaseInsensitive) == filter.size);
+          U64 bounds[2] = {0};
+          if(has_thread_idx || has_block_idx_only) for EachElement(bound_idx, bounds)
+          {
+            Rng1U64 search_range = r1u64(group.first_thread_idx, group.first_thread_idx + group.thread_count);
+            for(;search_range.min < search_range.max;)
+            {
+              CUDA_InfoThread thread = {0};
+              rd_gpu_info_read_struct(process, cuda_info_addr_make(CUDA_InfoTable_Threads, center_1u64(search_range)*sizeof(CUDA_InfoThread)), &thread);
+              S32 compare = cuda_dim3_compare(thread.block_idx, block_idx);
+              if(compare == 0 && has_thread_idx)
+              {
+                compare = cuda_dim3_compare(thread.thread_idx, thread_idx);
+              }
+              if(compare < (S32)bound_idx) { search_range.min = center_1u64(search_range) + 1; }
+              else                         { search_range.max = center_1u64(search_range); }
+            }
+            bounds[bound_idx] = search_range.min;
+          }
+          if(bounds[0] < bounds[1])
+          {
+            record_vaddr = cuda_info_addr_make(CUDA_InfoTable_Threads, bounds[0]*sizeof(CUDA_InfoThread));
+            records_count = bounds[1] - bounds[0];
+          }
+        }
+        
+        // jj: candidate's (first) row matches -> push
+        if(record_vaddr != 0)
+        {
+          DR_FStrList fstrs = rd_title_fstrs_from_gpu_row(scratch.arena, process, record_vaddr);
+          FuzzyMatchRangeList matches = fuzzy_match_find(scratch.arena, filter, dr_string_from_fstrs(scratch.arena, &fstrs));
+          if(matches.count == matches.needle_part_count)
+          {
+            RD_GpuRowRange *row_range = &accel->row_ranges[accel->row_ranges_count];
+            row_range->process    = process;
+            row_range->base_vaddr = record_vaddr;
+            row_range->stride     = sizeof(CUDA_InfoThread);
+            row_range->count      = records_count;
+            accel->row_ranges_count += 1;
+            accel->rows_count += records_count;
+          }
+        }
+      }
+    }
+    scratch_end(scratch);
+  }
+  
+  //- jj: root -> the kernels of every process
+  else
+  {
+    D_EntityArray processes = d_entity_array_from_kind(D_EntityKind_Process);
+    accel->row_ranges       = push_array(arena, RD_GpuRowRange, processes.count);
+    accel->row_ranges_count = processes.count;
+    for EachIndex(idx, processes.count)
+    {
+      CUDA_InfoHeader header = rd_gpu_info_header_from_process(processes.v[idx]);
+      RD_GpuRowRange *row_range = &accel->row_ranges[idx];
+      row_range->process    = processes.v[idx];
+      row_range->base_vaddr = cuda_info_addr_make(CUDA_InfoTable_Kernels, 0);
+      row_range->stride     = sizeof(CUDA_InfoKernel);
+      row_range->count      = header.is_suspended ? header.kernel_count : 0;
+      accel->rows_count += row_range->count;
+    }
+  }
+  info.user_data = accel;
+  info.expr_count = accel->rows_count;
+  return info;
+}
+
+E_TYPE_EXPAND_RANGE_FUNCTION_DEF(gpu_threads)
+{
+  RD_GpuThreadsAccel *accel = (RD_GpuThreadsAccel *)user_data;
+  U64 out_idx = 0;
+  U64 row_range_base_idx = 0;
+  for EachIndex(row_range_idx, accel->row_ranges_count)
+  {
+    RD_GpuRowRange *row_range = &accel->row_ranges[row_range_idx];
+    String8 process_string = d_string_from_handle(arena, row_range->process->handle);
+    Rng1U64 row_idx_range = intersect_1u64(idx_range, r1u64(row_range_base_idx, row_range_base_idx + row_range->count));
+    for(U64 row_idx = row_idx_range.min; row_idx < row_idx_range.max; row_idx += 1, out_idx += 1)
+    {
+      U64 record_vaddr = row_range->base_vaddr + (row_idx - row_range_base_idx)*row_range->stride;
+      evals_out[out_idx] = e_eval_wrapf(eval, "query:gpu_threads.%S$%I64x", process_string, record_vaddr);
+    }
+    row_range_base_idx += row_range->count;
+  }
+}
+
+////////////////////////////////
 //~ rjf: Control Entity List Type Hooks (`processes`, `threads`, etc.)
 
 E_TYPE_ACCESS_FUNCTION_DEF(ctrl_entities)

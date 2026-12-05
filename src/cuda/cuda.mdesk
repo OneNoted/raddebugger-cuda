@@ -1,0 +1,257 @@
+// Copyright (c) Epic Games Tools
+// Licensed under the MIT license (https://opensource.org/license/mit/)
+
+////////////////////////////////
+//~ jj: Register Table
+//
+// One row per register. A register is bytes `[idx*size, (idx+1)*size)` of
+// `field` of `CUDA_RegBlock`; the block is its fields in table order, each
+// declared by the first register in it, which gives the field's `type` & (for
+// arrays) element `count`. `base` is nonzero for registers which alias other
+// registers; aliases are hidden from the register listing, but can still be
+// evaluated by name.
+
+@table(name          type        field        count                 idx   size  base  is_vector)
+CUDA_RegTable:
+{
+  {nil            -           -            -                     0     0     -     -}
+  {pc             U64         pc           -                     0     8     -     -}
+  {sp             U64         sp           -                     0     8     -     -}
+  {param_base     U64         param_base   -                     0     8     -     -}
+  {local_base     U64         local_base   -                     0     8     -     -}
+  {shared_base    U64         shared_base  -                     0     8     -     -}
+  {grid_id        U64         grid_id      -                     0     8     -     -}
+  {call_depth     U32         call_depth   -                     0     4     -     -}
+  {cc             U32         cc           -                     0     4     -     -}
+  {dev            U32         dev          -                     0     4     -     -}
+  {sm             U32         sm           -                     0     4     -     -}
+  {wp             U32         wp           -                     0     4     -     -}
+  {ln             U32         ln           -                     0     4     -     -}
+  {threadIdx      CUDA_Dim3   threadIdx    -                     0     12    -     x}
+  {blockIdx       CUDA_Dim3   blockIdx     -                     0     12    -     x}
+  {blockDim       CUDA_Dim3   blockDim     -                     0     12    -     x}
+  {gridDim        CUDA_Dim3   gridDim      -                     0     12    -     x}
+  {exception      U32         exception    -                     0     4     -     -}
+  {valid          U32         valid        -                     0     4     -     -}
+  {p0             U32         p            CUDA_PRED_COUNT       0     4     -     -}
+  {p1             -           p            -                     1     4     -     -}
+  {p2             -           p            -                     2     4     -     -}
+  {p3             -           p            -                     3     4     -     -}
+  {p4             -           p            -                     4     4     -     -}
+  {p5             -           p            -                     5     4     -     -}
+  {p6             -           p            -                     6     4     -     -}
+  {ra             U64         ra           CUDA_MAX_CALL_DEPTH   0     256   -     x}
+  {r0             U32         r            CUDA_REG_COUNT        0     4     -     -}
+  {r1             -           r            -                     1     4     -     -}
+  {r2             -           r            -                     2     4     -     -}
+  {r3             -           r            -                     3     4     -     -}
+  {r4             -           r            -                     4     4     -     -}
+  {r5             -           r            -                     5     4     -     -}
+  {r6             -           r            -                     6     4     -     -}
+  {r7             -           r            -                     7     4     -     -}
+  {r8             -           r            -                     8     4     -     -}
+  {r9             -           r            -                     9     4     -     -}
+  {r10            -           r            -                     10    4     -     -}
+  {r11            -           r            -                     11    4     -     -}
+  {r12            -           r            -                     12    4     -     -}
+  {r13            -           r            -                     13    4     -     -}
+  {r14            -           r            -                     14    4     -     -}
+  {r15            -           r            -                     15    4     -     -}
+  {r16            -           r            -                     16    4     -     -}
+  {r17            -           r            -                     17    4     -     -}
+  {r18            -           r            -                     18    4     -     -}
+  {r19            -           r            -                     19    4     -     -}
+  {r20            -           r            -                     20    4     -     -}
+  {r21            -           r            -                     21    4     -     -}
+  {r22            -           r            -                     22    4     -     -}
+  {r23            -           r            -                     23    4     -     -}
+  {r24            -           r            -                     24    4     -     -}
+  {r25            -           r            -                     25    4     -     -}
+  {r26            -           r            -                     26    4     -     -}
+  {r27            -           r            -                     27    4     -     -}
+  {r28            -           r            -                     28    4     -     -}
+  {r29            -           r            -                     29    4     -     -}
+  {r30            -           r            -                     30    4     -     -}
+  {r31            -           r            -                     31    4     -     -}
+  {r32            -           r            -                     32    4     -     -}
+  {r33            -           r            -                     33    4     -     -}
+  {r34            -           r            -                     34    4     -     -}
+  {r35            -           r            -                     35    4     -     -}
+  {r36            -           r            -                     36    4     -     -}
+  {r37            -           r            -                     37    4     -     -}
+  {r38            -           r            -                     38    4     -     -}
+  {r39            -           r            -                     39    4     -     -}
+  {r40            -           r            -                     40    4     -     -}
+  {r41            -           r            -                     41    4     -     -}
+  {r42            -           r            -                     42    4     -     -}
+  {r43            -           r            -                     43    4     -     -}
+  {r44            -           r            -                     44    4     -     -}
+  {r45            -           r            -                     45    4     -     -}
+  {r46            -           r            -                     46    4     -     -}
+  {r47            -           r            -                     47    4     -     -}
+  {r48            -           r            -                     48    4     -     -}
+  {r49            -           r            -                     49    4     -     -}
+  {r50            -           r            -                     50    4     -     -}
+  {r51            -           r            -                     51    4     -     -}
+  {r52            -           r            -                     52    4     -     -}
+  {r53            -           r            -                     53    4     -     -}
+  {r54            -           r            -                     54    4     -     -}
+  {r55            -           r            -                     55    4     -     -}
+  {r56            -           r            -                     56    4     -     -}
+  {r57            -           r            -                     57    4     -     -}
+  {r58            -           r            -                     58    4     -     -}
+  {r59            -           r            -                     59    4     -     -}
+  {r60            -           r            -                     60    4     -     -}
+  {r61            -           r            -                     61    4     -     -}
+  {r62            -           r            -                     62    4     -     -}
+  {r63            -           r            -                     63    4     -     -}
+  {r64            -           r            -                     64    4     -     -}
+  {r65            -           r            -                     65    4     -     -}
+  {r66            -           r            -                     66    4     -     -}
+  {r67            -           r            -                     67    4     -     -}
+  {r68            -           r            -                     68    4     -     -}
+  {r69            -           r            -                     69    4     -     -}
+  {r70            -           r            -                     70    4     -     -}
+  {r71            -           r            -                     71    4     -     -}
+  {r72            -           r            -                     72    4     -     -}
+  {r73            -           r            -                     73    4     -     -}
+  {r74            -           r            -                     74    4     -     -}
+  {r75            -           r            -                     75    4     -     -}
+  {r76            -           r            -                     76    4     -     -}
+  {r77            -           r            -                     77    4     -     -}
+  {r78            -           r            -                     78    4     -     -}
+  {r79            -           r            -                     79    4     -     -}
+  {r80            -           r            -                     80    4     -     -}
+  {r81            -           r            -                     81    4     -     -}
+  {r82            -           r            -                     82    4     -     -}
+  {r83            -           r            -                     83    4     -     -}
+  {r84            -           r            -                     84    4     -     -}
+  {r85            -           r            -                     85    4     -     -}
+  {r86            -           r            -                     86    4     -     -}
+  {r87            -           r            -                     87    4     -     -}
+  {r88            -           r            -                     88    4     -     -}
+  {r89            -           r            -                     89    4     -     -}
+  {r90            -           r            -                     90    4     -     -}
+  {r91            -           r            -                     91    4     -     -}
+  {r92            -           r            -                     92    4     -     -}
+  {r93            -           r            -                     93    4     -     -}
+  {r94            -           r            -                     94    4     -     -}
+  {r95            -           r            -                     95    4     -     -}
+  {r96            -           r            -                     96    4     -     -}
+  {r97            -           r            -                     97    4     -     -}
+  {r98            -           r            -                     98    4     -     -}
+  {r99            -           r            -                     99    4     -     -}
+  {r100           -           r            -                     100   4     -     -}
+  {r101           -           r            -                     101   4     -     -}
+  {r102           -           r            -                     102   4     -     -}
+  {r103           -           r            -                     103   4     -     -}
+  {r104           -           r            -                     104   4     -     -}
+  {r105           -           r            -                     105   4     -     -}
+  {r106           -           r            -                     106   4     -     -}
+  {r107           -           r            -                     107   4     -     -}
+  {r108           -           r            -                     108   4     -     -}
+  {r109           -           r            -                     109   4     -     -}
+  {r110           -           r            -                     110   4     -     -}
+  {r111           -           r            -                     111   4     -     -}
+  {r112           -           r            -                     112   4     -     -}
+  {r113           -           r            -                     113   4     -     -}
+  {r114           -           r            -                     114   4     -     -}
+  {r115           -           r            -                     115   4     -     -}
+  {r116           -           r            -                     116   4     -     -}
+  {r117           -           r            -                     117   4     -     -}
+  {r118           -           r            -                     118   4     -     -}
+  {r119           -           r            -                     119   4     -     -}
+  {r120           -           r            -                     120   4     -     -}
+  {r121           -           r            -                     121   4     -     -}
+  {r122           -           r            -                     122   4     -     -}
+  {r123           -           r            -                     123   4     -     -}
+  {r124           -           r            -                     124   4     -     -}
+  {r125           -           r            -                     125   4     -     -}
+  {r126           -           r            -                     126   4     -     -}
+  {r127           -           r            -                     127   4     -     -}
+  {rblk0          -           r            -                     0     256   r0    x}
+  {rblk1          -           r            -                     1     256   r0    x}
+  {rblk2          -           r            -                     2     256   r0    x}
+  {rblk3          -           r            -                     3     256   r0    x}
+}
+
+@enum CUDA_RegCode:
+{
+  @expand(CUDA_RegTable a) `$(a.name)`,
+  COUNT,
+}
+
+@struct CUDA_RegBlock:
+{
+  @expand(CUDA_RegTable a) `$(a.type != '-' -> a.type .. ' ' .. a.field)$(a.type != '-' && a.count != '-' -> '[' .. a.count .. ']')`,
+}
+
+@data(B8) cuda_reg_code_is_vector_table:
+{
+  @expand(CUDA_RegTable a) `$(a.is_vector == 'x' -> '1')$(a.is_vector != 'x' -> '0')`;
+}
+
+@data(String8) cuda_reg_code_name_table:
+{
+  @expand(CUDA_RegTable a) `str8_lit_comp("$(a.name)")`;
+}
+
+@data(U8) cuda_reg_code_base_table:
+{
+  @expand(CUDA_RegTable a) `$(a.base != '-' -> "CUDA_RegCode_" .. a.base)$(a.base == '-' -> 0)`;
+}
+
+@data(Rng1U16) cuda_reg_code_rng_table:
+{
+  @expand(CUDA_RegTable a) `$(a.name == 'nil' -> "{0}")$(a.name != 'nil' -> ("{(U16)(OffsetOf(CUDA_RegBlock, " .. a.field .. ") + " .. a.idx*a.size .. "), (U16)(OffsetOf(CUDA_RegBlock, " .. a.field .. ") + " .. a.idx*a.size .. " + " .. a.size .. ")}"))`,
+}
+
+////////////////////////////////
+//~ jj: Device Exception Table
+//
+// `number` is the device's own number for the exception (`CUDBGException_t`,
+// in NVIDIA's debugger API).
+
+@table(number  display_string)
+CUDA_ExceptionTable:
+{
+  {4   "illegal instruction"}
+  {5   "memory access out of range (of local or shared memory)"}
+  {6   "misaligned memory access"}
+  {7   "memory access in an invalid address space"}
+  {8   "invalid program counter"}
+  {9   "hardware stack overflow"}
+  {10  "illegal memory access (somewhere on the device; no thread is known to be at fault)"}
+  {12  "assertion failed"}
+  {14  "illegal memory access"}
+  {17  "cluster memory access out of range"}
+  {18  "access to a block of the cluster which is not present"}
+  {19  "stack corruption (stack canary overwritten)"}
+  {20  "invalid tensor memory access"}
+  {21  "tensor memory leak"}
+  {22  "call requires a newer driver"}
+  {23  "misaligned program counter"}
+  {24  "program counter overflow"}
+  {25  "misaligned register"}
+  {26  "illegal instruction encoding"}
+  {27  "illegal instruction parameter"}
+  {28  "register out of range"}
+  {29  "invalid constant memory access"}
+  {30  "memory access fault (address is not mapped on the device)"}
+  {31  "barrier arrive error"}
+  {32  "cluster was poisoned by an error in another block"}
+  {33  "API call stack error"}
+  {34  "block not present"}
+  {35  "stack overflow"}
+  {36  "tensor memory accelerator system call error"}
+}
+
+@data(U32) cuda_exception_number_table:
+{
+  @expand(CUDA_ExceptionTable a) `$(a.number)`;
+}
+
+@data(String8) cuda_exception_display_string_table:
+{
+  @expand(CUDA_ExceptionTable a) `str8_lit_comp("GPU: $(a.display_string)")`;
+}

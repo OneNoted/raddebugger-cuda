@@ -100,6 +100,7 @@ typedef enum ELF_MachineKindEnum
   ELF_MachineKind_TI_C6000    = 140,
   ELF_MachineKind_L1OM        = 180,
   ELF_MachineKind_K1OM        = 181,
+  ELF_MachineKind_CUDA        = 190,
   ELF_MachineKind_RISCV       = 243,
   ELF_MachineKind_S390_OLD    = 0xA390,
 }

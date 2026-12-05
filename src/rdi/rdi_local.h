@@ -9,6 +9,9 @@
 #if defined(X64_H)
 # include "rdi/x64/rdi_x64.h"
 #endif
+#if defined(CUDA_H)
+# include "rdi/cuda/rdi_cuda.h"
+#endif
 
 ////////////////////////////////
 //~ rjf: RDI Dumping Flags

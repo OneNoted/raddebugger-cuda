@@ -145,6 +145,7 @@ if [[ "${radbin:-0}"               == "1" ]]; then didbuild=1 && compile -DRDI_U
 if [[ "${radlink:-0}"              == "1" ]]; then didbuild=1 && compile -DRDI_USE_ZSTD=1 ../src/linker/lnk.c zstd.a $cc_link -o radlink; fi
 if [[ "${torture:-0}"              == "1" ]]; then didbuild=1 && compile -DRDI_USE_ZSTD=1 ../src/torture/torture_main.c zstd.a $cc_link $cc_os_gfx $cc_render $cc_font_provider -o torture; fi
 if [[ "${ryan_scratch:-0}"         == "1" ]]; then didbuild=1 && compile ../src/scratch/ryan_scratch.c $cc_link $cc_os_gfx $cc_render $cc_font_provider -o ryan_scratch; fi
+if [[ "${cuda_scratch:-0}"         == "1" ]]; then didbuild=1 && compile ../src/scratch/cuda_scratch.c $cc_link -o cuda_scratch; fi
 cd ..
 
 # --- Warn On No Builds -------------------------------------------------------

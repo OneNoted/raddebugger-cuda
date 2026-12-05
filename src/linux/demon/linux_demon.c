@@ -973,6 +973,7 @@ lnx_dmn_thread_write_reg_block(LNX_DMN_Thread *thread)
       case Arch_arm64:
       case Arch_arm32:
       case Arch_x86:
+      case Arch_cuda:
       case Arch_COUNT:
       case Arch_Null:{}break;
       case Arch_x64:
@@ -1152,6 +1153,7 @@ lnx_dmn_set_single_step_flag(LNX_DMN_Thread *thread, B32 is_on)
   switch(thread->process->ctx->arch)
   {
     case Arch_x86:
+    case Arch_cuda:
     case Arch_arm32:
     case Arch_arm64:
     case Arch_COUNT:
@@ -1175,6 +1177,7 @@ lnx_dmn_tls_root_vaddr_from_reg_block(int fd, Arch arch, void *reg_block)
   switch(arch)
   {
     case Arch_x86:
+    case Arch_cuda:
     case Arch_arm32:
     case Arch_arm64:
     case Arch_Null:
@@ -1215,6 +1218,7 @@ lnx_dmn_push_event_load_module(Arena *arena, DMN_EventList *events, LNX_DMN_Thre
     e->string           = module_name;
     e->module_info      = module_info;
   }
+  lnx_dmn_cuda_notify_host_module_load(process, module_name, module->base_vaddr);
 }
 
 internal void
@@ -1240,6 +1244,7 @@ dmn_init(void)
   lnx_dmn_state->entities_base  = push_array(lnx_dmn_state->entities_arena, LNX_DMN_Entity, 0);
   lnx_dmn_state->halter_mutex   = mutex_alloc();
   lnx_dmn_entity_alloc(LNX_DMN_EntityKind_Null);
+  lnx_dmn_cuda_init();
   
   // rjf: set up id <-> entity tables
   {
@@ -1401,6 +1406,7 @@ dmn_ctrl_kill(DMN_CtrlCtx *ctx, DMN_Handle process_handle, U32 exit_code)
   LNX_DMN_Process *process = lnx_dmn_process_from_handle(process_handle);
   if(process)
   {
+    lnx_dmn_cuda_notify_process_kill(process);
     result = LNX_RETRY_ON_EINTR(kill(process->pid, SIGKILL)) >= 0;
   }
   mutex_drop(lnx_dmn_state->halter_mutex);
@@ -1415,7 +1421,34 @@ dmn_ctrl_detach(DMN_CtrlCtx *ctx, DMN_Handle process_handle)
   LNX_DMN_Process *process = lnx_dmn_process_from_handle(process_handle);
   if(process)
   {
-    result = LNX_RETRY_ON_EINTR(ptrace(PTRACE_DETACH, process->pid, 0, 0)) >= 0;
+    //- jj: let go of devices, take probe traps out; every thread but the main one is let go of here
+    lnx_dmn_cuda_notify_process_detach(process);
+    void *main_signo = 0;
+    for EachNode(active_trap, LNX_DMN_ActiveTrap, process->ctx->first_probe_trap)
+    {
+      lnx_dmn_write(process->fd, r1u64(active_trap->trap->vaddr, active_trap->trap->vaddr + active_trap->swap_bytes.size), active_trap->swap_bytes.str);
+    }
+    for EachNode(thread, LNX_DMN_Thread, process->first_thread)
+    {
+      // jj: thread hit a trap which it did not get to report -> take that signal off of it
+      siginfo_t queued = {0};
+      if(ptrace(PTRACE_PEEKSIGINFO, thread->tid, &(struct __ptrace_peeksiginfo_args){.nr = 1}, &queued) == 1 && queued.si_signo == SIGTRAP && queued.si_code == SI_KERNEL && LNX_RETRY_ON_EINTR(ptrace(PTRACE_CONT, thread->tid, 0, 0)) >= 0)
+      {
+        LNX_RETRY_ON_EINTR(waitpid(thread->tid, 0, __WALL));
+      }
+      if(thread->is_reg_block_dirty)
+      {
+        lnx_dmn_thread_write_reg_block(thread);
+      }
+      
+      // jj: a signal which was reported, but not delivered yet, goes with its thread
+      void *signo = (void *)(thread->pass_through_signal ? thread->pass_through_signo : 0);
+      if(thread->tid != process->pid) { LNX_RETRY_ON_EINTR(ptrace(PTRACE_DETACH, thread->tid, 0, signo)); }
+      else                            { main_signo = signo; }
+    }
+    result = LNX_RETRY_ON_EINTR(ptrace(PTRACE_DETACH, process->pid, 0, main_signo)) >= 0;
+    process->state = LNX_DMN_ProcessState_Detached;
+    lnx_dmn_cuda_notify_process_detached(process, result);
   }
   mutex_drop(lnx_dmn_state->halter_mutex);
   return result;
@@ -1443,6 +1476,49 @@ dmn_ctrl_run(Arena *arena, DMN_CtrlCtx *ctx, DMN_RunCtrls *ctrls)
   mutex_take(lnx_dmn_state->halter_mutex);
   
   //////////////////////////////
+  //- jj: detached processes -> generate events, release
+  //
+  for(LNX_DMN_Process *process = lnx_dmn_state->first_process, *next = 0; process != 0; process = next)
+  {
+    next = process->next;
+    if(process->state == LNX_DMN_ProcessState_Detached)
+    {
+      for(LNX_DMN_Thread *thread = process->first_thread, *next_thread = 0; thread != 0; thread = next_thread)
+      {
+        next_thread = thread->next;
+        DMN_Event *e = dmn_event_list_push(arena, &events);
+        e->kind    = DMN_EventKind_ExitThread;
+        e->process = lnx_dmn_handle_from_process(process);
+        e->thread  = lnx_dmn_handle_from_thread(thread);
+        U64 key = (U64)thread->tid;
+        U64 slot_idx = u64_hash_from_str8(str8_struct(&key))%lnx_dmn_state->thread_from_tid_slots_count;
+        DLLRemove_NP(lnx_dmn_state->thread_from_tid_slots[slot_idx].first, lnx_dmn_state->thread_from_tid_slots[slot_idx].last, thread, tid_next, tid_prev);
+        lnx_dmn_entity_release((LNX_DMN_Entity *)thread);
+      }
+      lnx_dmn_cuda_notify_process_exit(arena, &events, process, 1);
+      for(LNX_DMN_Module *module = process->ctx->first_module; module != 0; module = module->order_next)
+      {
+        lnx_dmn_push_event_unload_module(arena, &events, process, module);
+      }
+      DMN_Event *e = dmn_event_list_push(arena, &events);
+      e->kind    = DMN_EventKind_ExitProcess;
+      e->process = lnx_dmn_handle_from_process(process);
+      U64 key = (U64)process->pid;
+      U64 slot_idx = u64_hash_from_str8(str8_struct(&key))%lnx_dmn_state->process_from_pid_slots_count;
+      DLLRemove_NP(lnx_dmn_state->process_from_pid_slots[slot_idx].first, lnx_dmn_state->process_from_pid_slots[slot_idx].last, process, pid_next, pid_prev);
+      DLLRemove(lnx_dmn_state->first_process, lnx_dmn_state->last_process, process);
+      lnx_dmn_state->process_count -= 1;
+      LNX_RETRY_ON_EINTR(close(process->fd));
+      process->ctx->ref_count -= 1;
+      if(process->ctx->ref_count == 0)
+      {
+        lnx_dmn_entity_release((LNX_DMN_Entity *)process->ctx);
+      }
+      lnx_dmn_entity_release((LNX_DMN_Entity *)process);
+    }
+  }
+  
+  //////////////////////////////
   //- rjf: wait for signals from the running threads, generate events
   //
   if(lnx_dmn_state->process_count > 0)
@@ -1462,7 +1538,7 @@ dmn_ctrl_run(Arena *arena, DMN_CtrlCtx *ctx, DMN_RunCtrls *ctrls)
           for EachIndex(n_idx, n->count)
           {
             DMN_Trap *trap = n->v+n_idx;
-            if(trap->flags == 0)
+            if(trap->flags == 0 && !lnx_dmn_cuda_trap_is_device(trap))
             {
               dmn_process_read(trap->process, r1u64(trap->vaddr, trap->vaddr + bytes_per_trap), trap_swap_bytes + trap_idx*bytes_per_trap);
             }
@@ -1480,7 +1556,7 @@ dmn_ctrl_run(Arena *arena, DMN_CtrlCtx *ctx, DMN_RunCtrls *ctrls)
           for EachIndex(n_idx, n->count)
           {
             DMN_Trap *trap = n->v+n_idx;
-            if(trap->flags == 0)
+            if(trap->flags == 0 && !lnx_dmn_cuda_trap_is_device(trap))
             {
               dmn_process_write(trap->process, r1u64(trap->vaddr, trap->vaddr + bytes_per_trap), arch_info->trap_instruction.str);
             }
@@ -1499,6 +1575,11 @@ dmn_ctrl_run(Arena *arena, DMN_CtrlCtx *ctx, DMN_RunCtrls *ctrls)
           lnx_dmn_set_single_step_flag(single_step_thread, 1);
         }
       }
+      
+      ////////////////////////////
+      //- jj: prepare devices for this run; a run which they carry out by themselves resumes no host thread
+      //
+      B32 run_handled_by_device = lnx_dmn_cuda_prepare_run(arena, &events, ctrls);
       
       ////////////////////////////
       //- rjf: schedule threads to run
@@ -1567,7 +1648,7 @@ dmn_ctrl_run(Arena *arena, DMN_CtrlCtx *ctx, DMN_RunCtrls *ctrls)
             }
             
             // resume thread
-            if(!is_frozen)
+            if(!is_frozen && !run_handled_by_device)
             {
               AssertAlways(thread->state == LNX_DMN_ThreadState_Stopped);
               
@@ -1634,7 +1715,7 @@ dmn_ctrl_run(Arena *arena, DMN_CtrlCtx *ctx, DMN_RunCtrls *ctrls)
       StoppedPreCloneThreadID *first_stopped_pre_clone_thread_id = 0;
       StoppedPreCloneThreadID *last_stopped_pre_clone_thread_id = 0;
       B32 is_halt_done = 0;
-      for(;;)
+      for(;!run_handled_by_device;)
       {
         //////////////////////////
         //- rjf: wait for a signal (unblock halts)
@@ -1643,6 +1724,10 @@ dmn_ctrl_run(Arena *arena, DMN_CtrlCtx *ctx, DMN_RunCtrls *ctrls)
         pid_t wait_id = 0;
         {
           mutex_drop(lnx_dmn_state->halter_mutex);
+          if(lnx_dmn_cuda_state->process && !lnx_dmn_cuda_state->is_broken && first_scheduled_thread && running_thread_count == scheduled_thread_count)
+          {
+            lnx_dmn_cuda_wait(first_scheduled_thread->v->tid);
+          }
           wait_id = LNX_RETRY_ON_EINTR(waitpid(-1, &status, __WALL|__WNOTHREAD));
           mutex_take(lnx_dmn_state->halter_mutex);
         }
@@ -1732,6 +1817,7 @@ dmn_ctrl_run(Arena *arena, DMN_CtrlCtx *ctx, DMN_RunCtrls *ctrls)
               process_done = 1;
               process_new = 1;
               process_new_flags = process->debug_subprocesses ? LNX_DMN_CreateProcessFlag_DebugSubprocesses : 0;
+              process_new_flags |= LNX_DMN_CreateProcessFlag_Rebased;
               signal_handled = 1;
             }break;
           }
@@ -2260,6 +2346,25 @@ dmn_ctrl_run(Arena *arena, DMN_CtrlCtx *ctx, DMN_RunCtrls *ctrls)
                   {
                     lnx_dmn_thread_write_ip(thread, ip - arch_info->trap_instruction.size);
                   }
+                  
+                  //- jj: rolled back onto a byte which is no trap of ours -> it ended the thread's last instruction; undo
+                  // NOTE(jj): the thread would execute that byte as a trap - swallowed as a ghost trap while debugged, fatal once detached
+                  B32 ip_is_good = (lnx_dmn_ip_from_thread(thread) == ip);
+                  for EachNode(active_trap, LNX_DMN_ActiveTrap, process->ctx->first_probe_trap)
+                  {
+                    ip_is_good |= (active_trap->trap->vaddr == ip-1);
+                  }
+                  for EachNode(n, DMN_TrapChunkNode, ctrls->traps.first)
+                  {
+                    for EachIndex(n_idx, n->count)
+                    {
+                      ip_is_good |= (n->v[n_idx].flags == 0 && n->v[n_idx].vaddr == ip-1 && dmn_handle_match(n->v[n_idx].process, process_handle));
+                    }
+                  }
+                  if(!ip_is_good)
+                  {
+                    lnx_dmn_thread_write_ip(thread, ip);
+                  }
                 }
                 
                 // rjf: stop event for unrecognized thread -> this references a thread we
@@ -2457,6 +2562,7 @@ dmn_ctrl_run(Arena *arena, DMN_CtrlCtx *ctx, DMN_RunCtrls *ctrls)
           // rjf: last thread in process? -> exit process too
           if(thread_process->thread_count == 0)
           {
+            lnx_dmn_cuda_notify_process_exit(arena, &events, thread_process, thread_done_report_events);
             // rjf: push module events
             if(thread_done_report_events)
             {
@@ -3123,6 +3229,37 @@ dmn_ctrl_run(Arena *arena, DMN_CtrlCtx *ctx, DMN_RunCtrls *ctrls)
           new_process->ctx->ref_count += 1;
           
           ////////////////////////
+          //- jj: process was attached to -> seize its other threads, before any of them can run into a probe trap;
+          // interrupted, they report their first stop the way new threads do
+          //
+          for(B32 seized_any = 1; seized_any;)
+          {
+            seized_any = 0;
+            FileIter *it = file_iter_begin(scratch.arena, str8f(scratch.arena, "/proc/%d/task", new_process->pid), 0);
+            for(FileInfo info = {0}; file_iter_next(scratch.arena, it, &info);)
+            {
+              pid_t tid = (pid_t)u64_from_str8(info.name, 10);
+              if(lnx_dmn_ptrace_seize(tid) >= 0)
+              {
+                LNX_DMN_Thread *seized_thread = &lnx_dmn_entity_alloc(LNX_DMN_EntityKind_Thread)->thread;
+                seized_thread->tid       = tid;
+                seized_thread->state     = LNX_DMN_ThreadState_PendingCreation;
+                seized_thread->process   = new_process;
+                seized_thread->reg_block = push_array(new_process->ctx->arena, U8, arch_info_from_arch(new_process->ctx->arch)->reg_block_size);
+                DLLPushBack(new_process->first_thread, new_process->last_thread, seized_thread);
+                new_process->thread_count += 1;
+                U64 key = (U64)tid;
+                U64 slot_idx = u64_hash_from_str8(str8_struct(&key))%lnx_dmn_state->thread_from_tid_slots_count;
+                DLLPushBack_NP(lnx_dmn_state->thread_from_tid_slots[slot_idx].first, lnx_dmn_state->thread_from_tid_slots[slot_idx].last, seized_thread, tid_next, tid_prev);
+                lnx_dmn_state->threads_pending_creation += 1;
+                LNX_RETRY_ON_EINTR(ptrace(PTRACE_INTERRUPT, tid, 0, 0));
+                seized_any = 1;
+              }
+            }
+            file_iter_end(it);
+          }
+          
+          ////////////////////////
           //- rjf: install probe traps - only needed in processes without cloned memory
           //
           if(!(process_new_flags & LNX_DMN_CreateProcessFlag_ClonedMemory))
@@ -3240,6 +3377,26 @@ dmn_ctrl_run(Arena *arena, DMN_CtrlCtx *ctx, DMN_RunCtrls *ctrls)
         }
         
         //////////////////////////
+        //- jj: process was created -> one which was attached to has more modules & threads already
+        //
+        if(new_process)
+        {
+          // jj: modules which the loader lists
+          GNU_RDebugInfo64 rdebug = {0};
+          GNU_LinkMap64 map = {0};
+          gnu_read_r_debug(lnx_dmn_machine_op_mem_read, &new_process->fd, new_process->ctx->rdebug_vaddr, new_process->ctx->arch, &rdebug);
+          for(U64 map_vaddr = rdebug.r_map; map_vaddr != 0; map_vaddr = map.next_vaddr)
+          {
+            if(gnu_read_link_map(lnx_dmn_machine_op_mem_read, &new_process->fd, map_vaddr, new_process->ctx->dl_class, &map) != MachineOpResult_Ok) { break; }
+            lnx_dmn_module_alloc(new_process->ctx, new_process->fd, map.addr_vaddr, map.name_vaddr, 0, 0);
+          }
+          
+          // jj: threads which were seized as the process was created come after its main thread
+          DLLRemove(new_process->first_thread, new_process->last_thread, thread);
+          DLLPushFront(new_process->first_thread, new_process->last_thread, thread);
+        }
+        
+        //////////////////////////
         //- rjf: process was created -> report events for module loads
         //
         if(new_process)
@@ -3271,6 +3428,14 @@ dmn_ctrl_run(Arena *arena, DMN_CtrlCtx *ctx, DMN_RunCtrls *ctrls)
       }
       
       ////////////////////////////
+      //- jj: every host thread is stopped -> service the CUDA debug agent, gather what devices have to report
+      //
+      if(!run_handled_by_device)
+      {
+        lnx_dmn_cuda_handle_stop(arena, &events, ctrls, is_halt_done);
+      }
+      
+      ////////////////////////////
       //- rjf: halted -> push halt event, reset halter state
       //
       if(is_halt_done)
@@ -3281,6 +3446,9 @@ dmn_ctrl_run(Arena *arena, DMN_CtrlCtx *ctx, DMN_RunCtrls *ctrls)
         lnx_dmn_state->halt_code      = 0;
         lnx_dmn_state->halt_user_data = 0;
         lnx_dmn_state->is_halting     = 0;
+        
+        // jj: threads are on a gpu -> the halt is reported on the one which was last looked at
+        e->thread = lnx_dmn_cuda_thread_handle_from_last_use();
       }
       
       ////////////////////////////
@@ -3293,7 +3461,7 @@ dmn_ctrl_run(Arena *arena, DMN_CtrlCtx *ctx, DMN_RunCtrls *ctrls)
           for EachIndex(n_idx, n->count)
           {
             DMN_Trap *trap = n->v+n_idx;
-            if(trap->flags == 0)
+            if(trap->flags == 0 && !lnx_dmn_cuda_trap_is_device(trap))
             {
               dmn_process_write(trap->process, r1u64(trap->vaddr, trap->vaddr + bytes_per_trap), trap_swap_bytes + trap_idx*bytes_per_trap);
             }
@@ -3460,7 +3628,8 @@ dmn_process_read(DMN_Handle process_handle, Rng1U64 range, void *dst)
   DMN_AccessScope
   {
     LNX_DMN_Process *process = lnx_dmn_process_from_handle(process_handle);
-    if(process)
+    B32 is_device_read = (process != 0 && lnx_dmn_cuda_process_read(process, range, dst, &result));
+    if(process && !is_device_read)
     {
       result = lnx_dmn_read(process->fd, range, dst);
     }
@@ -3475,7 +3644,8 @@ dmn_process_write(DMN_Handle process_handle, Rng1U64 range, void *src)
   DMN_AccessScope
   {
     LNX_DMN_Process *process = lnx_dmn_process_from_handle(process_handle);
-    if(process)
+    B32 is_device_write = (process != 0 && lnx_dmn_cuda_process_write(process, range, src, &result));
+    if(process && !is_device_write)
     {
       result = lnx_dmn_write(process->fd, range, src);
     }
@@ -3498,6 +3668,10 @@ dmn_thread_read_reg_block(DMN_Handle thread_handle, void *reg_block)
       U64 reg_block_size = arch_info->reg_block_size;
       MemoryCopy(reg_block, thread->reg_block, reg_block_size);
     }
+    else
+    {
+      lnx_dmn_cuda_thread_read_reg_block(thread_handle, reg_block);
+    }
     result = 1;
   }
   return result;
@@ -3517,6 +3691,10 @@ dmn_thread_write_reg_block(DMN_Handle thread_handle, void *reg_block)
       MemoryCopy(thread->reg_block, reg_block, reg_block_size);
       thread->is_reg_block_dirty = 1;
       result = 1;
+    }
+    else
+    {
+      result = lnx_dmn_cuda_thread_write_reg_block(thread_handle, reg_block);
     }
   }
   return result;
@@ -3653,3 +3831,9 @@ dmn_process_iter_end(DMN_ProcessIter *iter)
   }
   MemoryZeroStruct(iter);
 }
+
+////////////////////////////////
+//~ jj: CUDA Device Debugging Extension
+
+#include "linux/demon/linux_demon_cuda_rpc.c"
+#include "linux/demon/linux_demon_cuda.c"

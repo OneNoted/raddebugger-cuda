@@ -316,6 +316,7 @@ RDI_ArchTable:
   {NULL    0     0}
   {X64     1     8}
   {X86     2     4}
+  {CUDA    3     8}
 }
 
 @table(name value)
@@ -418,6 +419,171 @@ RDI_RegCodeX64Table:
   {cetssp          94}
 }
 
+// NOTE(jj): numbered like `CUDA_RegCode`
+@table(name value)
+RDI_RegCodeCUDATable:
+{
+  {nil            0}
+  {pc             1}
+  {sp             2}
+  {param_base     3}
+  {local_base     4}
+  {shared_base    5}
+  {grid_id        6}
+  {call_depth     7}
+  {cc             8}
+  {dev            9}
+  {sm             10}
+  {wp             11}
+  {ln             12}
+  {threadIdx      13}
+  {blockIdx       14}
+  {blockDim       15}
+  {gridDim        16}
+  {exception      17}
+  {valid          18}
+  {p0             19}
+  {p1             20}
+  {p2             21}
+  {p3             22}
+  {p4             23}
+  {p5             24}
+  {p6             25}
+  {ra             26}
+  {r0             27}
+  {r1             28}
+  {r2             29}
+  {r3             30}
+  {r4             31}
+  {r5             32}
+  {r6             33}
+  {r7             34}
+  {r8             35}
+  {r9             36}
+  {r10            37}
+  {r11            38}
+  {r12            39}
+  {r13            40}
+  {r14            41}
+  {r15            42}
+  {r16            43}
+  {r17            44}
+  {r18            45}
+  {r19            46}
+  {r20            47}
+  {r21            48}
+  {r22            49}
+  {r23            50}
+  {r24            51}
+  {r25            52}
+  {r26            53}
+  {r27            54}
+  {r28            55}
+  {r29            56}
+  {r30            57}
+  {r31            58}
+  {r32            59}
+  {r33            60}
+  {r34            61}
+  {r35            62}
+  {r36            63}
+  {r37            64}
+  {r38            65}
+  {r39            66}
+  {r40            67}
+  {r41            68}
+  {r42            69}
+  {r43            70}
+  {r44            71}
+  {r45            72}
+  {r46            73}
+  {r47            74}
+  {r48            75}
+  {r49            76}
+  {r50            77}
+  {r51            78}
+  {r52            79}
+  {r53            80}
+  {r54            81}
+  {r55            82}
+  {r56            83}
+  {r57            84}
+  {r58            85}
+  {r59            86}
+  {r60            87}
+  {r61            88}
+  {r62            89}
+  {r63            90}
+  {r64            91}
+  {r65            92}
+  {r66            93}
+  {r67            94}
+  {r68            95}
+  {r69            96}
+  {r70            97}
+  {r71            98}
+  {r72            99}
+  {r73            100}
+  {r74            101}
+  {r75            102}
+  {r76            103}
+  {r77            104}
+  {r78            105}
+  {r79            106}
+  {r80            107}
+  {r81            108}
+  {r82            109}
+  {r83            110}
+  {r84            111}
+  {r85            112}
+  {r86            113}
+  {r87            114}
+  {r88            115}
+  {r89            116}
+  {r90            117}
+  {r91            118}
+  {r92            119}
+  {r93            120}
+  {r94            121}
+  {r95            122}
+  {r96            123}
+  {r97            124}
+  {r98            125}
+  {r99            126}
+  {r100           127}
+  {r101           128}
+  {r102           129}
+  {r103           130}
+  {r104           131}
+  {r105           132}
+  {r106           133}
+  {r107           134}
+  {r108           135}
+  {r109           136}
+  {r110           137}
+  {r111           138}
+  {r112           139}
+  {r113           140}
+  {r114           141}
+  {r115           142}
+  {r116           143}
+  {r117           144}
+  {r118           145}
+  {r119           146}
+  {r120           147}
+  {r121           148}
+  {r122           149}
+  {r123           150}
+  {r124           151}
+  {r125           152}
+  {r126           153}
+  {r127           154}
+  {rblk0          155}
+  {rblk1          156}
+  {rblk2          157}
+  {rblk3          158}
+}
+
 @enum(RDI_U32) RDI_Arch:
 {
   @expand(RDI_ArchTable a) `$(a.name .. =>10) = $(a.value)`
@@ -438,6 +604,16 @@ RDI_RegCodeX64Table:
 @xlist RDI_RegCodeX64_XList:
 {
   @expand(RDI_RegCodeX64Table a) `$(a.name), $(a.value)`
+}
+
+@enum(RDI_U8) RDI_RegCodeCUDA:
+{
+  @expand(RDI_RegCodeCUDATable a) `$(a.name .. =>14) = $(a.value)`
+}
+
+@xlist RDI_RegCodeCUDA_XList:
+{
+  @expand(RDI_RegCodeCUDATable a) `$(a.name), $(a.value)`
 }
 
 ////////////////////////////////
@@ -705,7 +881,8 @@ RDI_LanguageTable:
   {C           1}
   {CPlusPlus   2}
   {Masm        3}
-  {COUNT       4}
+  {PTX         4}
+  {COUNT       5}
 }
 
 @enum(RDI_U32) RDI_Language:

@@ -85,6 +85,7 @@ d_string_from_msg_kind(D_MsgKind kind)
     case D_MsgKind_Detach:                    {result = str8_lit("Detach");}break;
     case D_MsgKind_Run:                       {result = str8_lit("Run");}break;
     case D_MsgKind_SingleStep:                {result = str8_lit("SingleStep");}break;
+    case D_MsgKind_FocusGpuThread:            {result = str8_lit("FocusGpuThread");}break;
     case D_MsgKind_SetUserEntryPoints:        {result = str8_lit("SetUserEntryPoints");}break;
     case D_MsgKind_SetModuleDebugInfoPath:    {result = str8_lit("SetModuleDebugInfoPath");}break;
   }
@@ -392,6 +393,9 @@ d_serialized_string_from_msg_list(Arena *arena, D_MsgList *msgs)
       str8_serial_push_struct(scratch.arena, &msgs_srlzed, &msg->auto_download_debug_info);
       str8_serial_push_struct(scratch.arena, &msgs_srlzed, &msg->deploy);
       str8_serial_push_array (scratch.arena, &msgs_srlzed, &msg->exception_code_filters[0], ArrayCount(msg->exception_code_filters));
+      str8_serial_push_struct(scratch.arena, &msgs_srlzed, &msg->gpu_regs_vaddr);
+      str8_serial_push_struct(scratch.arena, &msgs_srlzed, &msg->gpu_block_idx);
+      str8_serial_push_struct(scratch.arena, &msgs_srlzed, &msg->gpu_thread_idx);
       
       // rjf: write address string
       str8_serial_push_struct(scratch.arena, &msgs_srlzed, &msg->address.size);
@@ -498,6 +502,9 @@ d_msg_list_from_serialized_string(Arena *arena, String8 string)
       read_off += str8_deserial_read_struct(string, read_off, &msg->auto_download_debug_info);
       read_off += str8_deserial_read_struct(string, read_off, &msg->deploy);
       read_off += str8_deserial_read_array (string, read_off, &msg->exception_code_filters[0], ArrayCount(msg->exception_code_filters));
+      read_off += str8_deserial_read_struct(string, read_off, &msg->gpu_regs_vaddr);
+      read_off += str8_deserial_read_struct(string, read_off, &msg->gpu_block_idx);
+      read_off += str8_deserial_read_struct(string, read_off, &msg->gpu_thread_idx);
       
       // rjf: read address string
       read_off += str8_deserial_read_struct(string, read_off, &msg->address.size);
@@ -1585,6 +1592,7 @@ d_thread_read_reg_block(D_Handle handle, void *reg_block)
         result = response.good;
         if(result)
         {
+          response.data.size = Min(response.data.size, arch_info_from_arch(d_entity_from_handle(handle)->arch)->reg_block_size); // jj: a server sends blocks of its own architecture's size
           MemoryCopy(reg_block, response.data.str, response.data.size);
         }
         scratch_end(scratch);
@@ -2204,6 +2212,13 @@ d_unwind_from_thread(Arena *arena, D_Handle thread, U64 endt_us)
   if(regs_block_good)
   {
     unwind.flags = 0;
+    
+    // jj: bad unwind info can lead back onto a frame which was already visited, forever -> one earlier frame is remembered
+    // (a later one each time the frame count doubles), and a step back onto it counts as no progress
+    U64 cycle_check_ip = arch_ip_from_reg_block(arch_info, regs_block);
+    U64 cycle_check_sp = arch_sp_from_reg_block(arch_info, regs_block);
+    U64 cycle_check_next_frame_count = 2;
+    
     for(;!unwind.flags;)
     {
       U64 start_ip = arch_ip_from_reg_block(arch_info, regs_block);
@@ -2223,6 +2238,13 @@ d_unwind_from_thread(Arena *arena, D_Handle thread, U64 endt_us)
       D_ModuleInfo *module_info = d_info_from_module(access, module_entity->handle);
       UWND_Unwinder unwinder = module_info->unwinder;
       UWND_ModuleInfo unwinder_module_info = {module_entity->vaddr_range.min, module_info->unwind_info};
+      
+      //- jj: no unwinder from the module -> architecture's
+      if(unwinder == UWND_Unwinder_Null) switch(arch)
+      {
+        default:{}break;
+        case Arch_cuda:{unwinder = UWND_Unwinder_CUDA;}break;
+      }
       
       //- rjf: thread * module -> tls vaddr
       U64 tls_vaddr = 0;
@@ -2343,6 +2365,11 @@ d_unwind_from_thread(Arena *arena, D_Handle thread, U64 endt_us)
       //
       B32 step_made_progress = (arch_ip_from_reg_block(arch_info, regs_block) != start_ip ||
                                 arch_sp_from_reg_block(arch_info, regs_block) != start_sp);
+      if(arch_ip_from_reg_block(arch_info, regs_block) == cycle_check_ip &&
+         arch_sp_from_reg_block(arch_info, regs_block) == cycle_check_sp)
+      {
+        step_made_progress = 0;
+      }
       if(step_is_good && step_made_progress && arch_ip_from_reg_block(arch_info, regs_block) != 0)
       {
         D_UnwindFrameNode *frame_node = push_array(scratch.arena, D_UnwindFrameNode, 1);
@@ -2351,6 +2378,12 @@ d_unwind_from_thread(Arena *arena, D_Handle thread, U64 endt_us)
         MemoryCopy(f->regs, regs_block, arch_reg_block_size);
         DLLPushBack(first_frame_node, last_frame_node, frame_node);
         frame_node_count += 1;
+        if(frame_node_count == cycle_check_next_frame_count)
+        {
+          cycle_check_ip = arch_ip_from_reg_block(arch_info, regs_block);
+          cycle_check_sp = arch_sp_from_reg_block(arch_info, regs_block);
+          cycle_check_next_frame_count *= 2;
+        }
       }
       
       //- rjf: close access
@@ -2815,6 +2848,7 @@ d_ctrl_thread__entry_point(void *p)
           case D_MsgKind_Detach:            {d_ctrl_thread__detach              (ctrl_ctx, msg);}break;
           case D_MsgKind_Run:               {d_ctrl_thread__run                 (ctrl_ctx, msg);}break;
           case D_MsgKind_SingleStep:        {d_ctrl_thread__single_step         (ctrl_ctx, msg);}break;
+          case D_MsgKind_FocusGpuThread:    {d_ctrl_thread__focus_gpu_thread    (ctrl_ctx, msg);}break;
           
           //- rjf: configuration
           case D_MsgKind_SetUserEntryPoints:
@@ -2977,8 +3011,49 @@ d_ctrl_thread__append_resolved_module_user_bp_traps(Arena *arena, D_EvalScope *e
         rdi_parsed_from_source_line_map(rdi, src_line_map, &line_map);
         U32 voff_count = 0;
         U64 *voffs = rdi_line_voffs_from_num(&line_map, pt.line, &voff_count);
+        
+        // jj: line has no code of its own -> the lookup rounded up to the next one which does
+        B32 line_is_exact = 0;
+        for EachIndex(num_idx, line_map.count)
+        {
+          if(line_map.nums[num_idx] == pt.line)
+          {
+            line_is_exact = 1;
+            break;
+          }
+        }
+        RDI_ParsedNameMap procedures_name_map = {0};
+        rdi_parsed_from_name_map(rdi, rdi_element_from_name_idx(rdi, NameMaps, RDI_NameMapKind_Procedures), &procedures_name_map);
         for(U32 i = 0; i < voff_count; i += 1)
         {
+          // jj: rounded up into the host-side wrapper which launches a gpu kernel -> skip
+          // NOTE(jj): a kernel's lines have code in its gpu module only; in the host module they round up to its wrapper, next to a launch stub named after it
+          B32 is_kernel_launch_wrapper = 0;
+          if(!line_is_exact)
+          {
+            String8 stub_prefix = str8_lit("__device_stub_");
+            RDI_Symbol *procedure = rdi_procedure_from_voff(rdi, voffs[i]);
+            String8 name = {0};
+            String8 link_name = {0};
+            name.str = rdi_string_from_idx(rdi, procedure->name_string_idx, &name.size);
+            link_name.str = rdi_string_from_idx(rdi, procedure->link_name_string_idx, &link_name.size);
+            if(str8_match(str8_prefix(name, stub_prefix.size), stub_prefix, 0))
+            {
+              is_kernel_launch_wrapper = 1;
+            }
+            else if(link_name.size != 0)
+            {
+              String8 stub_name = str8f(scratch.arena, "%S%S", stub_prefix, link_name);
+              RDI_NameMapNode *node = rdi_name_map_lookup(rdi, &procedures_name_map, stub_name.str, stub_name.size);
+              U32 id_count = 0;
+              if(node != 0)
+              {
+                rdi_matches_from_map_node(rdi, node, &id_count);
+              }
+              is_kernel_launch_wrapper = (id_count != 0);
+            }
+          }
+          if(is_kernel_launch_wrapper) { continue; }
           U64 vaddr = voffs[i] + base_vaddr;
           DMN_Trap trap = {process_dmn, vaddr, (U64)bp};
           dmn_trap_chunk_list_push(arena, traps_out, 256, &trap);
@@ -3002,6 +3077,26 @@ d_ctrl_thread__append_resolved_module_user_bp_traps(Arena *arena, D_EvalScope *e
         trap.flags = d_dmn_trap_flags_from_breakpoint_flags(bp->flags);
         trap.size = bp->size;
         dmn_trap_chunk_list_push(arena, traps_out, 256, &trap);
+      }
+      
+      // jj: gpu module has functions of that name -> trap at each too
+      // NOTE(jj): a name evaluates to one address, & a kernel's is that of the host function which launches it.
+      switch(module_entity->arch)
+      {
+        default:{}break;
+        case Arch_cuda:
+        {
+          RDI_ParsedNameMap procedures_name_map = {0};
+          rdi_parsed_from_name_map(rdi, rdi_element_from_name_idx(rdi, NameMaps, RDI_NameMapKind_Procedures), &procedures_name_map);
+          RDI_NameMapNode *node = rdi_name_map_lookup(rdi, &procedures_name_map, expr.str, expr.size);
+          U32 procedure_idxs_count = 0;
+          U32 *procedure_idxs = (node != 0) ? rdi_matches_from_map_node(rdi, node, &procedure_idxs_count) : 0;
+          for EachIndex(idx, procedure_idxs_count)
+          {
+            DMN_Trap trap = {process_dmn, base_vaddr + rdi_first_voff_from_procedure(rdi, rdi_element_from_name_idx(rdi, Procedures, procedure_idxs[idx])), (U64)bp};
+            dmn_trap_chunk_list_push(arena, traps_out, 256, &trap);
+          }
+        }break;
       }
     }
   }
@@ -3916,6 +4011,34 @@ d_ctrl_thread__next_dmn_event(Arena *arena, DMN_CtrlCtx *ctrl_ctx, D_Msg *msg, D
         }
       }
       
+      //- jj: gpu code image -> unpack unwind info & gpu generation from its file
+      switch(module_info->arch)
+      {
+        default:{}break;
+        case Arch_cuda:
+        {
+          String8 module_data = data_from_file_path(scratch2.arena, module_path);
+          ELF_Bin module_bin = elf_bin_from_data(scratch2.arena, module_data);
+          
+          //- jj: gpu code unwinder: call frame info is not loaded onto the gpu
+          unwinder = UWND_Unwinder_CUDA;
+          CUDA_UWND_ModuleUnwindInfo *unwind_info = push_array(arena, CUDA_UWND_ModuleUnwindInfo, 1);
+          for EachIndex(shdr_idx, module_bin.shdrs.count)
+          {
+            ELF_Shdr64 *shdr = &module_bin.shdrs.v[shdr_idx];
+            if(str8_match(elf_name_from_shdr64(module_data, &module_bin, shdr), str8_lit(".debug_frame"), 0))
+            {
+              unwind_info->debug_frame = str8_copy(arena, str8_substr(module_data, r1u64(shdr->sh_offset, shdr->sh_offset + shdr->sh_size)));
+              break;
+            }
+          }
+          unwind_info_opaque = unwind_info;
+          
+          //- jj: gpu generation which the image's code is for -> disassembler
+          cuda_dasm_set_sm_version(cuda_sm_version_from_elf_flags(module_bin.hdr.e_flags));
+        }break;
+      }
+      
       //- rjf: compute local symbol server cache path for this debug info
       String8 local_symbol_server_cache_path = smsv_local_debug_info_path_from_key(scratch2.arena, str8_skip_last_slash(module_info->debug_info_path), module_info->debug_info_guid, module_info->debug_info_age);
       
@@ -4027,6 +4150,18 @@ d_ctrl_thread__next_dmn_event(Arena *arena, DMN_CtrlCtx *ctrl_ctx, D_Msg *msg, D
       // rjf: open debug info
       DI_Key initial_dbgi_key = di_key_from_path_timestamp(initial_debug_info_path, debug_info_timestamp);
       di_open(initial_dbgi_key);
+      
+      //- jj: gpu code image -> wait for its debug info; its code launches right after, & can be over sooner than that converts
+      switch(event->arch)
+      {
+        default:{}break;
+        case Arch_cuda:
+        {
+          Access *access = access_open();
+          di_rdi_from_key(access, initial_dbgi_key, 1, now_time_us() + 10*1000000ull);
+          access_close(access);
+        }break;
+      }
       scratch_end(scratch2);
     }break;
     
@@ -4219,6 +4354,13 @@ d_ctrl_eval_space_read(E_Space space, void *out, E_SpaceRangeInfo *out_range_inf
           Rng1U64 legal_range = r1u64(0, regs_size);
           Rng1U64 read_range = intersect_1u64(legal_range, range);
           U64 read_size = dim_1u64(read_range);
+          
+          // jj: thread stands in for another -> take the range from that one's register block, in process memory
+          if(entity == d_ctrl_state->ctrl_thread_reg_alias_thread)
+          {
+            U64 alias_vaddr = d_ctrl_state->ctrl_thread_reg_alias_vaddr;
+            read_size = d_process_read(d_process_from_entity(entity)->handle, r1u64(alias_vaddr + read_range.min, alias_vaddr + read_range.max), (U8 *)regs + read_range.min);
+          }
           MemoryCopy(out, (U8 *)regs + read_range.min, read_size);
           result = (read_size == dim_1u64(range));
           scratch_end(scratch);
@@ -4484,6 +4626,80 @@ internal void
 d_ctrl_thread__eval_scope_end(D_EvalScope *scope)
 {
   access_close(scope->access);
+}
+
+//- jj: gpu breakpoint conditions
+
+internal B32
+d_ctrl_thread__gpu_bp_conditions_pass(D_BreakpointList *user_bps, D_Entity *thread, U64 vaddr, String8List conditions, U64 *regs_vaddr_out)
+{
+  ProfBeginFunction();
+  Temp scratch = scratch_begin(0, 0);
+  B32 result = 0;
+  D_Entity *process = d_process_from_entity(thread);
+  
+  //- jj: compile conditions, in the scope of the event's thread
+  // NOTE(jj): every thread at the instruction shares that scope; each is evaluated with its register block (in process memory, like the tables) standing in
+  D_EvalScope *eval_scope = d_ctrl_thread__eval_scope_begin(scratch.arena, user_bps, thread);
+  U64 bytecodes_count = 0;
+  String8 *bytecodes = push_array(scratch.arena, String8, conditions.node_count);
+  for(String8Node *n = conditions.first; n != 0; n = n->next)
+  {
+    E_Eval eval = e_eval_from_stringf("(%S) != 0", n->string); // jj: a condition which is a variable by itself evaluates to where that is
+    bytecodes[bytecodes_count] = str8_copy(scratch.arena, eval.bytecode);
+    bytecodes_count += 1;
+  }
+  
+  //- jj: read header & groups of the gpu state tables
+  CUDA_InfoHeader header = {0};
+  d_process_read_struct(process->handle, cuda_info_addr_make(CUDA_InfoTable_Header, 0), &header);
+  B32 header_is_good = (header.magic == CUDA_INFO_MAGIC && header.version == CUDA_INFO_VERSION && header.is_suspended);
+  U64 groups_count = header_is_good ? header.group_count : 0;
+  U64 groups_vaddr = cuda_info_addr_make(CUDA_InfoTable_Groups, 0);
+  CUDA_InfoGroup *groups = push_array_no_zero(scratch.arena, CUDA_InfoGroup, groups_count);
+  groups_count = Min(groups_count, d_process_read(process->handle, r1u64(groups_vaddr, groups_vaddr + sizeof(CUDA_InfoGroup)*groups_count), groups)/sizeof(CUDA_InfoGroup));
+  
+  //- jj: evaluate for each thread at the breakpoint, in table order, until one passes
+  U64 threads_cap = 4096;
+  CUDA_InfoThread *threads = push_array_no_zero(scratch.arena, CUDA_InfoThread, threads_cap);
+  U64 threads_evaluated = 0;
+  d_ctrl_state->ctrl_thread_reg_alias_thread = thread;
+  for EachIndex(group_idx, groups_count)
+  {
+    CUDA_InfoGroup *group = &groups[group_idx];
+    if(group->vaddr != vaddr || !(group->flags & CUDA_InfoThreadFlag_AtBreakpoint)) { continue; }
+    for(U64 group_thread_idx = 0; group_thread_idx < group->thread_count; group_thread_idx += threads_cap)
+    {
+      U64 threads_vaddr = cuda_info_addr_make(CUDA_InfoTable_Threads, sizeof(CUDA_InfoThread)*(group->first_thread_idx + group_thread_idx));
+      U64 threads_count = Min(threads_cap, group->thread_count - group_thread_idx);
+      threads_count = Min(threads_count, d_process_read(process->handle, r1u64(threads_vaddr, threads_vaddr + sizeof(CUDA_InfoThread)*threads_count), threads)/sizeof(CUDA_InfoThread));
+      for EachIndex(thread_idx, threads_count)
+      {
+        if(!(threads[thread_idx].flags & CUDA_InfoThreadFlag_AtBreakpoint)) { continue; }
+        d_ctrl_state->ctrl_thread_reg_alias_vaddr = threads[thread_idx].regs_vaddr;
+        threads_evaluated += 1;
+        for EachIndex(bytecode_idx, bytecodes_count)
+        {
+          // NOTE(jj): as for host threads, a condition which cannot be evaluated passes
+          E_Interpretation interpretation = e_interpret(bytecodes[bytecode_idx]);
+          if(!(interpretation.code == E_InterpretationCode_Good && interpretation.value.u64 == 0))
+          {
+            result = 1;
+            regs_vaddr_out[0] = threads[thread_idx].regs_vaddr;
+            goto done;
+          }
+        }
+      }
+    }
+  }
+  done:;
+  d_ctrl_state->ctrl_thread_reg_alias_thread = 0;
+  d_ctrl_state->ctrl_thread_reg_alias_vaddr = 0;
+  d_ctrl_thread__eval_scope_end(eval_scope);
+  log_infof("gpu_conditional_breakpoint: evaluated for %I64u threads; %s\n", threads_evaluated, result ? "one passed" : "none passed");
+  scratch_end(scratch);
+  ProfEnd();
+  return result;
 }
 
 //- rjf: server connection lookups
@@ -5834,6 +6050,7 @@ d_ctrl_thread__run(DMN_CtrlCtx *ctrl_ctx, D_Msg *msg)
         for(D_Entity *thread = process->first; thread != &d_entity_nil; thread = thread->next)
         {
           if(thread->kind != D_EntityKind_Thread) { continue; }
+          if(arch_info_from_arch(thread->arch)->trap_instruction.size == 0) { continue; } // NOTE(jj): no trap instruction -> never stuck on one
           U64 rip = d_ip_from_thread(thread->handle);
           
           // rjf: determine if thread is frozen
@@ -6023,6 +6240,7 @@ d_ctrl_thread__run(DMN_CtrlCtx *ctrl_ctx, D_Msg *msg)
     B32 spoof_mode = 0;
     D_Spoof spoof = {0};
     DMN_TrapChunkList entry_traps = {0};
+    U64 gpu_bp_prequalified_vaddr = 0;
     
     ////////////////////////////
     //- rjf: produce run controls, fill controls that are loop invariants
@@ -6583,6 +6801,12 @@ d_ctrl_thread__run(DMN_CtrlCtx *ctrl_ctx, D_Msg *msg)
           hit_user_bp = 1;
         }
         
+        // jj: selected thread runs another kind of code than this one (host vs. gpu), or is gone -> it cannot get there itself; no filter
+        if(d_entity_from_handle(msg->entity)->arch != arch)
+        {
+          filter_unselected_threads = 0;
+        }
+        
         // rjf: if this breakpoint filters unselected threads, check that the current thread matches
         // the selected, *or* that we have no selected thread at all.
         if(!hit_conditional_bp_but_filtered && filter_unselected_threads)
@@ -6594,6 +6818,56 @@ d_ctrl_thread__run(DMN_CtrlCtx *ctrl_ctx, D_Msg *msg)
             hit_conditional_bp_but_filtered = 1;
             log_infof("thread_filtered_breakpoint_hit: 'not selected thread, and so filtered'\n");
           }
+        }
+        
+        // jj: gpu breakpoint -> its event stands for every thread which arrived at it; evaluate hit stop conditions for each
+        switch(arch)
+        {
+          default:{}break;
+          case Arch_cuda:
+          if(conditions.node_count != 0)
+          {
+            B32 passed = 0;
+            B32 retargeted = 0;
+            
+            // jj: event is the answer to the request made below -> its thread is known to pass
+            if(gpu_bp_prequalified_vaddr == event->instruction_pointer)
+            {
+              passed = 1;
+              gpu_bp_prequalified_vaddr = 0;
+            }
+            
+            // jj: otherwise -> evaluate; passed for a thread other than the event's -> retarget
+            // NOTE(jj): the breakpoint is requested to be reported again, as hit by that thread; the next run does that, & resumes nothing. until then, this event is void
+            else
+            {
+              CUDA_RegBlock regs = {0};
+              d_thread_read_reg_block(thread->handle, &regs);
+              U64 regs_vaddr = cuda_seg_addr_make(CUDA_SegKind_Regs, cuda_lane_id_make(regs.dev, regs.sm, regs.wp, regs.ln), 0);
+              U64 passed_regs_vaddr = 0;
+              passed = d_ctrl_thread__gpu_bp_conditions_pass(&msg->user_bps, thread, event->instruction_pointer, conditions, &passed_regs_vaddr);
+              if(passed && passed_regs_vaddr != regs_vaddr)
+              {
+                CUDA_InfoRequest request = {0};
+                request.magic      = CUDA_INFO_MAGIC;
+                request.kind       = CUDA_InfoRequestKind_ReportBreakpoint;
+                request.regs_vaddr = passed_regs_vaddr;
+                request.vaddr      = event->instruction_pointer;
+                retargeted = d_process_write_struct(process->handle, cuda_info_addr_make(CUDA_InfoTable_Request, 0), &request);
+              }
+              if(retargeted)
+              {
+                gpu_bp_prequalified_vaddr = event->instruction_pointer;
+                use_stepping_logic = 0;
+              }
+            }
+            
+            // jj: store; no condition is left for the event's thread alone
+            hit_user_bp                     = (passed && !retargeted);
+            hit_conditional_bp_but_filtered = !passed;
+            MemoryZeroStruct(&conditions);
+            log_infof("gpu_conditional_breakpoint_hit: passed: %i, retargeted: %i\n", passed, retargeted);
+          }break;
         }
         
         // rjf: evaluate hit stop conditions
@@ -6653,7 +6927,7 @@ d_ctrl_thread__run(DMN_CtrlCtx *ctrl_ctx, D_Msg *msg)
       //- rjf: hit conditional user bp but filtered -> single step
       B32 cond_bp_single_step_stop = 0;
       D_EventCause cond_bp_single_step_stop_cause = D_EventCause_Null;
-      if(hit_conditional_bp_but_filtered) LogInfoNamedBlockF("conditional_bp_hit_single_step")
+      if(hit_conditional_bp_but_filtered && arch_info_from_arch(arch)->trap_instruction.size != 0) LogInfoNamedBlockF("conditional_bp_hit_single_step")
       {
         D_Handle thread = d_handle_from_dmn(server_id, event->thread);
         U64 thread_pre_rip = d_ip_from_thread(thread);
@@ -7032,6 +7306,79 @@ d_ctrl_thread__single_step(DMN_CtrlCtx *ctrl_ctx, D_Msg *msg)
       event->exception_code = stop_event->code;
       event->exception_kind = d_exception_kind_from_dmn(stop_event->exception_kind);
       event->vaddr_rng = r1u64(stop_event->address, stop_event->address);
+      event->rip_vaddr = stop_event->instruction_pointer;
+    }
+    d_c2u_push_events(&evts);
+  }
+  
+  scratch_end(scratch);
+  ProfEnd();
+}
+
+internal void
+d_ctrl_thread__focus_gpu_thread(DMN_CtrlCtx *ctrl_ctx, D_Msg *msg)
+{
+  ProfBeginFunction();
+  Temp scratch = scratch_begin(0, 0);
+  D_Handle process = msg->parent;
+  
+  //- jj: record start
+  {
+    D_EventList evts = {0};
+    D_Event *event = d_event_list_push(scratch.arena, &evts);
+    event->kind = D_EventKind_Started;
+    d_c2u_push_events(&evts);
+  }
+  
+  //- jj: leave a request for the thread with the demon; taken -> run
+  // NOTE(jj): the demon makes it a debugger thread, instead of resuming anything, & the run ends in a halt on it (see `CUDA_InfoRequest`)
+  DMN_Event *stop_event = 0;
+  D_ServerID stop_event_server_id = D_ServerID_LocalHost;
+  CUDA_InfoRequest request = {0};
+  request.magic      = CUDA_INFO_MAGIC;
+  request.kind       = CUDA_InfoRequestKind_Focus;
+  request.flags      = (msg->gpu_regs_vaddr == 0) ? (CUDA_InfoRequestFlag_ByLogicalCoords|CUDA_InfoRequestFlag_AnyKernel) : 0;
+  request.regs_vaddr = msg->gpu_regs_vaddr;
+  request.block_idx  = msg->gpu_block_idx;
+  request.thread_idx = msg->gpu_thread_idx;
+  if(d_process_write_struct(process, cuda_info_addr_make(CUDA_InfoTable_Request, 0), &request))
+  {
+    D_RunCtrls *run_ctrls = d_ctrl_thread__run_ctrls(scratch.arena);
+    run_ctrls->run_entities_are_unfrozen = 1;
+    d_ctrl_thread__server_run_ctrls_from_id_or_push(scratch.arena, run_ctrls, process.server_id);
+    for(B32 done = 0; !done;)
+    {
+      D_ServerID server_id = 0;
+      DMN_Event *event = d_ctrl_thread__next_dmn_event(scratch.arena, ctrl_ctx, msg, run_ctrls, 0, &server_id);
+      switch(event->kind)
+      {
+        default:{}break;
+        case DMN_EventKind_Error:
+        case DMN_EventKind_Exception:
+        case DMN_EventKind_Halt:
+        case DMN_EventKind_Trap:
+        case DMN_EventKind_Breakpoint:
+        case DMN_EventKind_SingleStep:
+        {
+          stop_event = event;
+          stop_event_server_id = server_id;
+          done = 1;
+        }break;
+      }
+    }
+  }
+  
+  //- jj: record stop: on the thread which was asked for, or else on the one which was selected before
+  {
+    B32 found = (stop_event != 0 && stop_event->kind == DMN_EventKind_Halt && !dmn_handle_match(stop_event->thread, dmn_handle_zero()));
+    D_EventList evts = {0};
+    D_Event *event = d_event_list_push(scratch.arena, &evts);
+    event->kind   = D_EventKind_Stopped;
+    event->cause  = found ? D_EventCause_FocusedThread : D_EventCause_InterruptedByHalt;
+    event->entity = found ? d_handle_from_dmn(stop_event_server_id, stop_event->thread) : msg->entity;
+    event->parent = process;
+    if(found)
+    {
       event->rip_vaddr = stop_event->instruction_pointer;
     }
     d_c2u_push_events(&evts);

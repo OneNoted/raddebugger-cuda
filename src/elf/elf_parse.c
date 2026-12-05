@@ -141,6 +141,20 @@ elf_base_addr_from_bin(ELF_Bin *bin)
       }
     }
   }
+  if(bin->hdr.e_machine == ELF_MachineKind_CUDA)
+  {
+    // NOTE(jj): a device image's segments all load at zero; once it is on a device, each
+    // code section sits at an absolute address, and the image starts at the lowest
+    for EachIndex(shdr_idx, bin->shdrs.count)
+    {
+      ELF_Shdr64 *shdr = &bin->shdrs.v[shdr_idx];
+      if((shdr->sh_flags & ELF_Shf_ExecInstr) && shdr->sh_addr != 0 &&
+         (base_vaddr == 0 || shdr->sh_addr < base_vaddr))
+      {
+        base_vaddr = shdr->sh_addr;
+      }
+    }
+  }
   return base_vaddr;
 }
 

@@ -30,6 +30,25 @@ arch_info_from_arch(Arch arch)
       result = &info;
     }break;
 #endif
+#if defined(CUDA_H)
+    case Arch_cuda:
+    {
+      // jj: no trap instruction is written into device code; the device's debug agent has its breakpoints
+      local_persist read_only ARCH_Info info =
+      {
+        .reg_block_size                  = sizeof(CUDA_RegBlock),
+        .instruction_pointer_reg_code    = CUDA_RegCode_pc,
+        .stack_pointer_reg_code          = CUDA_RegCode_sp,
+        .reg_code_count                  = CUDA_RegCode_COUNT,
+        .trap_instruction                = {0},
+        .reg_code_rng_table              = cuda_reg_code_rng_table,
+        .reg_code_name_table             = cuda_reg_code_name_table,
+        .reg_code_base_table             = cuda_reg_code_base_table,
+        .reg_code_is_vector_table        = cuda_reg_code_is_vector_table,
+      };
+      result = &info;
+    }break;
+#endif
   }
   return result;
 }
@@ -160,7 +179,7 @@ arch_reg_code_from_dw(Arch arch, DW_RegCode code)
   {
     ARCH_Info *arch_info = arch_info_from_arch(arch);
     U8 *dw_from_reg_code_table = arch_dw_from_reg_code_table_from_arch(arch);
-    for EachIndex(c, arch_info->reg_code_count)
+    if(dw_from_reg_code_table != &arch_reg_code_u8_nil) for EachIndex(c, arch_info->reg_code_count)
     {
       if(dw_from_reg_code_table[c] == code)
       {

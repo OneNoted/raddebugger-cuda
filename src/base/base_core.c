@@ -454,6 +454,7 @@ bit_size_from_arch(Arch arch)
     case Arch_x86:   arch_bitsize = 32; break;
     case Arch_arm64: arch_bitsize = 64; break;
     case Arch_arm32: arch_bitsize = 32; break;
+    case Arch_cuda:  arch_bitsize = 64; break;
     default: break;
   }
   return arch_bitsize;
@@ -473,6 +474,7 @@ max_ops_per_instruction_from_arch(Arch arch)
   {
     case Arch_Null: break;
     case Arch_x64: max_ops = 1; break;
+    case Arch_cuda: max_ops = 1; break;
     case Arch_x86:
     case Arch_arm32:
     case Arch_arm64: NotImplemented; break;
@@ -489,6 +491,7 @@ min_instruction_size_from_arch(Arch arch)
   {
     case Arch_Null: break;
     case Arch_x64: min_instruction_size = 1; break;
+    case Arch_cuda: min_instruction_size = 16; break;
     case Arch_x86:
     case Arch_arm32:
     case Arch_arm64: NotImplemented; break;
@@ -502,6 +505,34 @@ max_instruction_size_from_arch(Arch arch)
 {
   // TODO(rjf): make this real
   return 64;
+}
+
+internal U64
+max_threads_per_step_from_arch(Arch arch)
+{
+  U64 max_threads = 0;
+  switch(arch)
+  {
+    case Arch_x64:   max_threads = 1;  break;
+    case Arch_x86:   max_threads = 1;  break;
+    case Arch_arm64: max_threads = 1;  break;
+    case Arch_arm32: max_threads = 1;  break;
+    case Arch_cuda:  max_threads = 32; break;
+    default: break;
+  }
+  return max_threads;
+}
+
+internal U64
+fixed_stack_frame_size_from_arch(Arch arch)
+{
+  U64 frame_size = 0;
+  switch(arch)
+  {
+    case Arch_cuda: frame_size = 16; break;
+    default: break;
+  }
+  return frame_size;
 }
 
 ////////////////////////////////

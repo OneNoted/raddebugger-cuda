@@ -170,6 +170,7 @@ typedef enum D_MsgKind
   D_MsgKind_Detach,
   D_MsgKind_Run,
   D_MsgKind_SingleStep,
+  D_MsgKind_FocusGpuThread,
   D_MsgKind_SetUserEntryPoints,
   D_MsgKind_SetModuleDebugInfoPath,
   D_MsgKind_FreezeThread,
@@ -199,6 +200,9 @@ struct D_Msg
   B32 auto_download_debug_info;
   B32 deploy;
   U64 exception_code_filters[(D_ExceptionCodeKind_COUNT+63)/64];
+  U64 gpu_regs_vaddr;
+  CUDA_Dim3 gpu_block_idx;
+  CUDA_Dim3 gpu_thread_idx;
   String8 address;
   String8 path;
   String8List entry_points;
@@ -290,6 +294,7 @@ typedef enum D_EventCause
   D_EventCause_InterruptedByTrap,
   D_EventCause_InterruptedByException,
   D_EventCause_InterruptedByHalt,
+  D_EventCause_FocusedThread,
   D_EventCause_COUNT
 }
 D_EventCause;
@@ -443,6 +448,9 @@ internal D_TrapNet d_trap_net_from_thread__step_into_line(Arena *arena, D_Entity
 internal D_TrapNet d_trap_net_from_thread__step_out_scope(Arena *arena, D_Entity *thread);
 internal D_TrapNet d_trap_net_from_thread__step_to_exit(Arena *arena, D_Entity *thread);
 
+//- jj: partial line expansion
+internal void d_trap_net_extend_through_partial_lines(Arena *arena, D_Entity *process, D_TrapNet *net);
+
 ////////////////////////////////
 //~ rjf: Debug Info Lookups
 
@@ -456,6 +464,10 @@ internal D_LineListArray d_lines_array_from_dbgi_key_file_path_line_range(Arena 
 internal D_LineListArray d_lines_array_from_file_path_line_range(Arena *arena, String8 file_path, Rng1S64 line_num_range, U64 max_voffs_per_line);
 internal D_LineList d_lines_from_dbgi_key_file_path_line_num(Arena *arena, DI_Key dbgi_key, String8 file_path, S64 line_num, U64 max_voffs_per_line);
 internal D_LineList d_lines_from_file_path_line_num(Arena *arena, String8 file_path, S64 line_num, U64 max_voffs_per_line);
+
+//- jj: ptx file -> line info
+internal RDI_ParsedLineTable d_ptx_line_table_from_rdi_file_path(RDI_Parsed *rdi, String8 file_path);
+internal S64 d_ptx_line_num_from_dbgi_key_file_path_voff(DI_Key dbgi_key, String8 file_path, U64 voff);
 
 ////////////////////////////////
 //~ rjf: Target Controls

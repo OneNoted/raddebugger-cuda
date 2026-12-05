@@ -140,6 +140,7 @@ typedef enum RDI_ArchEnum
 RDI_Arch_NULL       = 0,
 RDI_Arch_X64        = 1,
 RDI_Arch_X86        = 2,
+RDI_Arch_CUDA       = 3,
 } RDI_ArchEnum;
 
 typedef RDI_U8 RDI_RegCode;
@@ -248,6 +249,170 @@ RDI_RegCodeX64_cetmsr     = 93,
 RDI_RegCodeX64_cetssp     = 94,
 } RDI_RegCodeX64Enum;
 
+typedef RDI_U8 RDI_RegCodeCUDA;
+typedef enum RDI_RegCodeCUDAEnum
+{
+RDI_RegCodeCUDA_nil            = 0,
+RDI_RegCodeCUDA_pc             = 1,
+RDI_RegCodeCUDA_sp             = 2,
+RDI_RegCodeCUDA_param_base     = 3,
+RDI_RegCodeCUDA_local_base     = 4,
+RDI_RegCodeCUDA_shared_base    = 5,
+RDI_RegCodeCUDA_grid_id        = 6,
+RDI_RegCodeCUDA_call_depth     = 7,
+RDI_RegCodeCUDA_cc             = 8,
+RDI_RegCodeCUDA_dev            = 9,
+RDI_RegCodeCUDA_sm             = 10,
+RDI_RegCodeCUDA_wp             = 11,
+RDI_RegCodeCUDA_ln             = 12,
+RDI_RegCodeCUDA_threadIdx      = 13,
+RDI_RegCodeCUDA_blockIdx       = 14,
+RDI_RegCodeCUDA_blockDim       = 15,
+RDI_RegCodeCUDA_gridDim        = 16,
+RDI_RegCodeCUDA_exception      = 17,
+RDI_RegCodeCUDA_valid          = 18,
+RDI_RegCodeCUDA_p0             = 19,
+RDI_RegCodeCUDA_p1             = 20,
+RDI_RegCodeCUDA_p2             = 21,
+RDI_RegCodeCUDA_p3             = 22,
+RDI_RegCodeCUDA_p4             = 23,
+RDI_RegCodeCUDA_p5             = 24,
+RDI_RegCodeCUDA_p6             = 25,
+RDI_RegCodeCUDA_ra             = 26,
+RDI_RegCodeCUDA_r0             = 27,
+RDI_RegCodeCUDA_r1             = 28,
+RDI_RegCodeCUDA_r2             = 29,
+RDI_RegCodeCUDA_r3             = 30,
+RDI_RegCodeCUDA_r4             = 31,
+RDI_RegCodeCUDA_r5             = 32,
+RDI_RegCodeCUDA_r6             = 33,
+RDI_RegCodeCUDA_r7             = 34,
+RDI_RegCodeCUDA_r8             = 35,
+RDI_RegCodeCUDA_r9             = 36,
+RDI_RegCodeCUDA_r10            = 37,
+RDI_RegCodeCUDA_r11            = 38,
+RDI_RegCodeCUDA_r12            = 39,
+RDI_RegCodeCUDA_r13            = 40,
+RDI_RegCodeCUDA_r14            = 41,
+RDI_RegCodeCUDA_r15            = 42,
+RDI_RegCodeCUDA_r16            = 43,
+RDI_RegCodeCUDA_r17            = 44,
+RDI_RegCodeCUDA_r18            = 45,
+RDI_RegCodeCUDA_r19            = 46,
+RDI_RegCodeCUDA_r20            = 47,
+RDI_RegCodeCUDA_r21            = 48,
+RDI_RegCodeCUDA_r22            = 49,
+RDI_RegCodeCUDA_r23            = 50,
+RDI_RegCodeCUDA_r24            = 51,
+RDI_RegCodeCUDA_r25            = 52,
+RDI_RegCodeCUDA_r26            = 53,
+RDI_RegCodeCUDA_r27            = 54,
+RDI_RegCodeCUDA_r28            = 55,
+RDI_RegCodeCUDA_r29            = 56,
+RDI_RegCodeCUDA_r30            = 57,
+RDI_RegCodeCUDA_r31            = 58,
+RDI_RegCodeCUDA_r32            = 59,
+RDI_RegCodeCUDA_r33            = 60,
+RDI_RegCodeCUDA_r34            = 61,
+RDI_RegCodeCUDA_r35            = 62,
+RDI_RegCodeCUDA_r36            = 63,
+RDI_RegCodeCUDA_r37            = 64,
+RDI_RegCodeCUDA_r38            = 65,
+RDI_RegCodeCUDA_r39            = 66,
+RDI_RegCodeCUDA_r40            = 67,
+RDI_RegCodeCUDA_r41            = 68,
+RDI_RegCodeCUDA_r42            = 69,
+RDI_RegCodeCUDA_r43            = 70,
+RDI_RegCodeCUDA_r44            = 71,
+RDI_RegCodeCUDA_r45            = 72,
+RDI_RegCodeCUDA_r46            = 73,
+RDI_RegCodeCUDA_r47            = 74,
+RDI_RegCodeCUDA_r48            = 75,
+RDI_RegCodeCUDA_r49            = 76,
+RDI_RegCodeCUDA_r50            = 77,
+RDI_RegCodeCUDA_r51            = 78,
+RDI_RegCodeCUDA_r52            = 79,
+RDI_RegCodeCUDA_r53            = 80,
+RDI_RegCodeCUDA_r54            = 81,
+RDI_RegCodeCUDA_r55            = 82,
+RDI_RegCodeCUDA_r56            = 83,
+RDI_RegCodeCUDA_r57            = 84,
+RDI_RegCodeCUDA_r58            = 85,
+RDI_RegCodeCUDA_r59            = 86,
+RDI_RegCodeCUDA_r60            = 87,
+RDI_RegCodeCUDA_r61            = 88,
+RDI_RegCodeCUDA_r62            = 89,
+RDI_RegCodeCUDA_r63            = 90,
+RDI_RegCodeCUDA_r64            = 91,
+RDI_RegCodeCUDA_r65            = 92,
+RDI_RegCodeCUDA_r66            = 93,
+RDI_RegCodeCUDA_r67            = 94,
+RDI_RegCodeCUDA_r68            = 95,
+RDI_RegCodeCUDA_r69            = 96,
+RDI_RegCodeCUDA_r70            = 97,
+RDI_RegCodeCUDA_r71            = 98,
+RDI_RegCodeCUDA_r72            = 99,
+RDI_RegCodeCUDA_r73            = 100,
+RDI_RegCodeCUDA_r74            = 101,
+RDI_RegCodeCUDA_r75            = 102,
+RDI_RegCodeCUDA_r76            = 103,
+RDI_RegCodeCUDA_r77            = 104,
+RDI_RegCodeCUDA_r78            = 105,
+RDI_RegCodeCUDA_r79            = 106,
+RDI_RegCodeCUDA_r80            = 107,
+RDI_RegCodeCUDA_r81            = 108,
+RDI_RegCodeCUDA_r82            = 109,
+RDI_RegCodeCUDA_r83            = 110,
+RDI_RegCodeCUDA_r84            = 111,
+RDI_RegCodeCUDA_r85            = 112,
+RDI_RegCodeCUDA_r86            = 113,
+RDI_RegCodeCUDA_r87            = 114,
+RDI_RegCodeCUDA_r88            = 115,
+RDI_RegCodeCUDA_r89            = 116,
+RDI_RegCodeCUDA_r90            = 117,
+RDI_RegCodeCUDA_r91            = 118,
+RDI_RegCodeCUDA_r92            = 119,
+RDI_RegCodeCUDA_r93            = 120,
+RDI_RegCodeCUDA_r94            = 121,
+RDI_RegCodeCUDA_r95            = 122,
+RDI_RegCodeCUDA_r96            = 123,
+RDI_RegCodeCUDA_r97            = 124,
+RDI_RegCodeCUDA_r98            = 125,
+RDI_RegCodeCUDA_r99            = 126,
+RDI_RegCodeCUDA_r100           = 127,
+RDI_RegCodeCUDA_r101           = 128,
+RDI_RegCodeCUDA_r102           = 129,
+RDI_RegCodeCUDA_r103           = 130,
+RDI_RegCodeCUDA_r104           = 131,
+RDI_RegCodeCUDA_r105           = 132,
+RDI_RegCodeCUDA_r106           = 133,
+RDI_RegCodeCUDA_r107           = 134,
+RDI_RegCodeCUDA_r108           = 135,
+RDI_RegCodeCUDA_r109           = 136,
+RDI_RegCodeCUDA_r110           = 137,
+RDI_RegCodeCUDA_r111           = 138,
+RDI_RegCodeCUDA_r112           = 139,
+RDI_RegCodeCUDA_r113           = 140,
+RDI_RegCodeCUDA_r114           = 141,
+RDI_RegCodeCUDA_r115           = 142,
+RDI_RegCodeCUDA_r116           = 143,
+RDI_RegCodeCUDA_r117           = 144,
+RDI_RegCodeCUDA_r118           = 145,
+RDI_RegCodeCUDA_r119           = 146,
+RDI_RegCodeCUDA_r120           = 147,
+RDI_RegCodeCUDA_r121           = 148,
+RDI_RegCodeCUDA_r122           = 149,
+RDI_RegCodeCUDA_r123           = 150,
+RDI_RegCodeCUDA_r124           = 151,
+RDI_RegCodeCUDA_r125           = 152,
+RDI_RegCodeCUDA_r126           = 153,
+RDI_RegCodeCUDA_r127           = 154,
+RDI_RegCodeCUDA_rblk0          = 155,
+RDI_RegCodeCUDA_rblk1          = 156,
+RDI_RegCodeCUDA_rblk2          = 157,
+RDI_RegCodeCUDA_rblk3          = 158,
+} RDI_RegCodeCUDAEnum;
+
 typedef RDI_U32 RDI_BinarySectionFlags;
 typedef enum RDI_BinarySectionFlagsEnum
 {
@@ -274,7 +439,8 @@ RDI_Language_NULL       = 0,
 RDI_Language_C          = 1,
 RDI_Language_CPlusPlus  = 2,
 RDI_Language_Masm       = 3,
-RDI_Language_COUNT      = 4,
+RDI_Language_PTX        = 4,
+RDI_Language_COUNT      = 5,
 } RDI_LanguageEnum;
 
 typedef RDI_U16 RDI_TypeKind;
@@ -591,6 +757,7 @@ X(RDI_U64, idx)\
 X(NULL)\
 X(X64)\
 X(X86)\
+X(CUDA)\
 
 #define RDI_RegCodeX64_XList \
 X(nil, 0)\
@@ -689,6 +856,167 @@ X(mxcsr_mask, 92)\
 X(cetmsr, 93)\
 X(cetssp, 94)\
 
+#define RDI_RegCodeCUDA_XList \
+X(nil, 0)\
+X(pc, 1)\
+X(sp, 2)\
+X(param_base, 3)\
+X(local_base, 4)\
+X(shared_base, 5)\
+X(grid_id, 6)\
+X(call_depth, 7)\
+X(cc, 8)\
+X(dev, 9)\
+X(sm, 10)\
+X(wp, 11)\
+X(ln, 12)\
+X(threadIdx, 13)\
+X(blockIdx, 14)\
+X(blockDim, 15)\
+X(gridDim, 16)\
+X(exception, 17)\
+X(valid, 18)\
+X(p0, 19)\
+X(p1, 20)\
+X(p2, 21)\
+X(p3, 22)\
+X(p4, 23)\
+X(p5, 24)\
+X(p6, 25)\
+X(ra, 26)\
+X(r0, 27)\
+X(r1, 28)\
+X(r2, 29)\
+X(r3, 30)\
+X(r4, 31)\
+X(r5, 32)\
+X(r6, 33)\
+X(r7, 34)\
+X(r8, 35)\
+X(r9, 36)\
+X(r10, 37)\
+X(r11, 38)\
+X(r12, 39)\
+X(r13, 40)\
+X(r14, 41)\
+X(r15, 42)\
+X(r16, 43)\
+X(r17, 44)\
+X(r18, 45)\
+X(r19, 46)\
+X(r20, 47)\
+X(r21, 48)\
+X(r22, 49)\
+X(r23, 50)\
+X(r24, 51)\
+X(r25, 52)\
+X(r26, 53)\
+X(r27, 54)\
+X(r28, 55)\
+X(r29, 56)\
+X(r30, 57)\
+X(r31, 58)\
+X(r32, 59)\
+X(r33, 60)\
+X(r34, 61)\
+X(r35, 62)\
+X(r36, 63)\
+X(r37, 64)\
+X(r38, 65)\
+X(r39, 66)\
+X(r40, 67)\
+X(r41, 68)\
+X(r42, 69)\
+X(r43, 70)\
+X(r44, 71)\
+X(r45, 72)\
+X(r46, 73)\
+X(r47, 74)\
+X(r48, 75)\
+X(r49, 76)\
+X(r50, 77)\
+X(r51, 78)\
+X(r52, 79)\
+X(r53, 80)\
+X(r54, 81)\
+X(r55, 82)\
+X(r56, 83)\
+X(r57, 84)\
+X(r58, 85)\
+X(r59, 86)\
+X(r60, 87)\
+X(r61, 88)\
+X(r62, 89)\
+X(r63, 90)\
+X(r64, 91)\
+X(r65, 92)\
+X(r66, 93)\
+X(r67, 94)\
+X(r68, 95)\
+X(r69, 96)\
+X(r70, 97)\
+X(r71, 98)\
+X(r72, 99)\
+X(r73, 100)\
+X(r74, 101)\
+X(r75, 102)\
+X(r76, 103)\
+X(r77, 104)\
+X(r78, 105)\
+X(r79, 106)\
+X(r80, 107)\
+X(r81, 108)\
+X(r82, 109)\
+X(r83, 110)\
+X(r84, 111)\
+X(r85, 112)\
+X(r86, 113)\
+X(r87, 114)\
+X(r88, 115)\
+X(r89, 116)\
+X(r90, 117)\
+X(r91, 118)\
+X(r92, 119)\
+X(r93, 120)\
+X(r94, 121)\
+X(r95, 122)\
+X(r96, 123)\
+X(r97, 124)\
+X(r98, 125)\
+X(r99, 126)\
+X(r100, 127)\
+X(r101, 128)\
+X(r102, 129)\
+X(r103, 130)\
+X(r104, 131)\
+X(r105, 132)\
+X(r106, 133)\
+X(r107, 134)\
+X(r108, 135)\
+X(r109, 136)\
+X(r110, 137)\
+X(r111, 138)\
+X(r112, 139)\
+X(r113, 140)\
+X(r114, 141)\
+X(r115, 142)\
+X(r116, 143)\
+X(r117, 144)\
+X(r118, 145)\
+X(r119, 146)\
+X(r120, 147)\
+X(r121, 148)\
+X(r122, 149)\
+X(r123, 150)\
+X(r124, 151)\
+X(r125, 152)\
+X(r126, 153)\
+X(r127, 154)\
+X(rblk0, 155)\
+X(rblk1, 156)\
+X(rblk2, 157)\
+X(rblk3, 158)\
+
 #define RDI_TopLevelInfo_XList \
 X(RDI_Arch, arch)\
 X(RDI_U32, exe_name_string_idx)\
@@ -777,6 +1105,7 @@ X(NULL)\
 X(C)\
 X(CPlusPlus)\
 X(Masm)\
+X(PTX)\
 X(COUNT)\
 
 #define RDI_TypeKind_XList \

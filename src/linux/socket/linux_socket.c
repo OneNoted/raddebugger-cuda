@@ -39,7 +39,7 @@ lnx_sock_listen_thread_entry_point(void *p)
       // rjf: accept new connection
       struct sockaddr_storage addr = {0};
       socklen_t addr_size = sizeof(addr);
-      int new_socket = LNX_RETRY_ON_EINTR(accept(session->tcp_listen_socket, (struct sockaddr *)&addr, &addr_size));
+      int new_socket = LNX_RETRY_ON_EINTR(accept4(session->tcp_listen_socket, (struct sockaddr *)&addr, &addr_size, SOCK_CLOEXEC)); // NOTE(jj): launched debuggees must not inherit it
       
       // rjf: unpack socket's endpoint info
       SOCK_Endpoint endpoint = {0};
@@ -139,9 +139,9 @@ lnx_sock_listen_thread_entry_point(void *p)
       // rjf: error -> socket was disconnected
       if(recv_result <= 0) RWMutexScope(stripe->rw_mutex, 1)
       {
-        close(con->socket);
         struct epoll_event evt = {0}; // NOTE(rjf): required on Linux pre-2.6.9
         LNX_RETRY_ON_EINTR(epoll_ctl(lnx_sock_state->epoll_fd, EPOLL_CTL_DEL, con->socket, &evt));
+        close(con->socket); // NOTE(jj): only after unregistering; a closed descriptor cannot be unregistered
         DLLRemove(slot->first, slot->last, con);
         con->next = stripe->free;
         stripe->free = con;
@@ -250,7 +250,7 @@ lnx_sock_sender_thread_entry_point(void *p)
         }
         
         // rjf: create
-        int new_socket = socket(AF_INET, SOCK_STREAM, 0);
+        int new_socket = socket(AF_INET, SOCK_STREAM|SOCK_CLOEXEC, 0);
         connect(new_socket, (struct sockaddr *)&endpoint_sockaddr, endpoint_sockaddr_size);
         
         // rjf: allocate & store in cache
@@ -300,6 +300,8 @@ lnx_sock_sender_thread_entry_point(void *p)
         {
           if(sock_endpoint_match(c->endpoint, endpoint) && c->protocol == protocol)
           {
+            struct epoll_event evt = {0}; // NOTE(jj): required on Linux pre-2.6.9
+            LNX_RETRY_ON_EINTR(epoll_ctl(lnx_sock_state->epoll_fd, EPOLL_CTL_DEL, c->socket, &evt));
             close(c->socket);
             DLLRemove(slot->first, slot->last, c);
             c->next = stripe->free;
@@ -359,7 +361,7 @@ sock_session_open(U16 port, SOCK_WakeupFunctionType *wakeup_hook, U64 recv_packe
   //- rjf: set up listener
   if(port != 0)
   {
-    session->tcp_listen_socket = socket(AF_INET, SOCK_STREAM, 0);
+    session->tcp_listen_socket = socket(AF_INET, SOCK_STREAM|SOCK_CLOEXEC, 0);
     U32 ipv6only = 0;
     setsockopt(session->tcp_listen_socket, IPPROTO_IPV6, IPV6_V6ONLY, (char *)&ipv6only, sizeof(ipv6only));
     struct sockaddr_in server_addr;

@@ -13,6 +13,7 @@
 //- rjf: [h]
 #include "base/base_inc.h"
 #include "x64/x64_inc.h"
+#include "cuda/cuda_inc.h"
 #include "arch/arch_inc.h"
 #include "socket/socket_inc.h"
 #include "demon/demon_inc.h"
@@ -21,6 +22,7 @@
 //- rjf: [c]
 #include "base/base_inc.c"
 #include "x64/x64_inc.c"
+#include "cuda/cuda_inc.c"
 #include "arch/arch_inc.c"
 #include "socket/socket_inc.c"
 #include "demon/demon_inc.c"

@@ -2138,6 +2138,16 @@ e_push_irtree_and_type_from_expr(Arena *arena, E_IRTreeAndType *root_parent, E_I
                 else if(!is_vector && reg_size == 2) {mapped_type_key = e_type_key_basic(E_TypeKind_U16);}
                 else if(!is_vector && reg_size == 4) {mapped_type_key = e_type_key_basic(E_TypeKind_U32);}
                 else if(!is_vector && reg_size == 8) {mapped_type_key = e_type_key_basic(E_TypeKind_U64);}
+                else if(is_vector && reg_size == 12)
+                {
+                  // NOTE(jj): 3 packed U32s (e.g. cuda's threadIdx, blockIdx) -> the shape they have in source
+                  E_MemberList dim3_members_list = {0};
+                  e_member_list_push_new(scratch.arena, &dim3_members_list, .type_key = e_type_key_basic(E_TypeKind_U32), .name = str8_lit("x"), .off = 0);
+                  e_member_list_push_new(scratch.arena, &dim3_members_list, .type_key = e_type_key_basic(E_TypeKind_U32), .name = str8_lit("y"), .off = 4);
+                  e_member_list_push_new(scratch.arena, &dim3_members_list, .type_key = e_type_key_basic(E_TypeKind_U32), .name = str8_lit("z"), .off = 8);
+                  E_MemberArray dim3_members = e_member_array_from_list(scratch.arena, &dim3_members_list);
+                  mapped_type_key = e_type_key_cons(.kind = E_TypeKind_Struct, .name = str8_lit("dim3"), .count = dim3_members.count, .members = dim3_members.v);
+                }
                 else
                 {
                   mapped_type_key = e_type_key_reg(arch, reg_code);
@@ -2206,6 +2216,20 @@ e_push_irtree_and_type_from_expr(Arena *arena, E_IRTreeAndType *root_parent, E_I
                   mapped_bytecode_mode = E_Mode_Offset;
                 }break;
               }
+            }
+            
+            // jj: register of a gpu thread -> part of its register block, like the register's name: assignable, & as wide as the type
+            switch(arch)
+            {
+              default:{}break;
+              case Arch_cuda: if(rdi_kind_from_location(location) == RDI_LocationKind_ValReg)
+              {
+                E_OpList reg_oplist = {0};
+                e_oplist_push_uconst(arena, &reg_oplist, arch_info_from_arch(arch)->reg_code_rng_table[arch_reg_code_from_rdi(arch, rdi_regcode_from_location(location))].min);
+                mapped_bytecode = e_bytecode_from_oplist(arena, &reg_oplist);
+                mapped_bytecode_mode = E_Mode_Offset;
+                mapped_bytecode_space = e_base_ctx->thread_reg_space;
+              }break;
             }
           }
           
@@ -2640,9 +2664,12 @@ e_append_oplist_from_irtree(Arena *arena, E_IRNode *root, E_Space *current_space
     
     case E_IRExtKind_SetSpace:
     {
+      // NOTE(jj): the tracked space must follow these ops - otherwise a later node which wants the
+      // space a child selected is taken to have it already (e.g. the second register in `reg_a + reg_b`)
       E_Space space = {0};
       MemoryCopy(&space, &root->value, sizeof(space));
       e_oplist_push_set_space(arena, out, space);
+      *current_space = space;
       for(E_IRNode *child = root->first;
           child != &e_irnode_nil;
           child = child->next)
@@ -2650,6 +2677,7 @@ e_append_oplist_from_irtree(Arena *arena, E_IRNode *root, E_Space *current_space
         e_append_oplist_from_irtree(arena, child, current_space, out);
       }
       e_oplist_push_set_space(arena, out, space);
+      *current_space = space;
     }break;
     
     case E_IRExtKind_SetBaseOff:

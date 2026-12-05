@@ -418,6 +418,7 @@
 #define OS_FEATURE_GRAPHICAL 1
 
 #define DMN_INIT_MANUAL 1
+#define CUDA_DASM_INIT_MANUAL 1
 #define D_INIT_MANUAL 1
 #define WM_INIT_MANUAL 1
 #define FP_INIT_MANUAL 1
@@ -433,6 +434,7 @@
 //- rjf: [h]
 #include "base/base_inc.h"
 #include "x64/x64_inc.h"
+#include "cuda/cuda_inc.h"
 #include "win32/win32_inc.h"
 #include "linux/linux_inc.h"
 #include "linker/base_ext/base_bit_array.h"
@@ -500,6 +502,7 @@
 //- rjf: [c]
 #include "base/base_inc.c"
 #include "x64/x64.c"
+#include "cuda/cuda_inc.c"
 #include "win32/win32_inc.c"
 #include "linux/linux_inc.c"
 #include "linker/base_ext/base_bit_array.c"
@@ -720,6 +723,7 @@ entry_point(CmdLine *cmd_line)
       //- rjf: manual layer initialization
       {
         dmn_init();
+        cuda_dasm_init();
         d_init();
         wm_init();
         fp_init();

@@ -139,6 +139,7 @@ arch_from_elf_machine(ELF_MachineKind e_machine)
     case ELF_MachineKind_ARM:     {arch = Arch_arm32;}break;
     case ELF_MachineKind_386:     {arch = Arch_x86;}break;
     case ELF_MachineKind_X86_64:  {arch = Arch_x64;}break;
+    case ELF_MachineKind_CUDA:    {arch = Arch_cuda;}break;
   }
   return arch;
 }

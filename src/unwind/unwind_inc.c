@@ -8,3 +8,6 @@
 #if defined(EH_FRAME_H)
 # include "eh_frame/unwind/eh_frame_unwind.c"
 #endif
+#if defined(CUDA_H)
+# include "cuda/unwind/cuda_unwind.c"
+#endif

@@ -126,6 +126,13 @@ E_TYPE_EXPAND_INFO_FUNCTION_DEF(unattached_processes);
 E_TYPE_EXPAND_RANGE_FUNCTION_DEF(unattached_processes);
 
 ////////////////////////////////
+//~ jj: `gpu_threads` Type Hooks
+
+E_TYPE_ACCESS_FUNCTION_DEF(gpu_threads);
+E_TYPE_EXPAND_INFO_FUNCTION_DEF(gpu_threads);
+E_TYPE_EXPAND_RANGE_FUNCTION_DEF(gpu_threads);
+
+////////////////////////////////
 //~ rjf: Control Entity List Type Hooks (`processes`, `threads`, etc.)
 
 E_TYPE_ACCESS_FUNCTION_DEF(ctrl_entities);

@@ -276,6 +276,18 @@ d_cmd_list_push_new(Arena *arena, D_CmdList *cmds, D_CmdKind kind, D_CmdParams *
 //     stream.
 // - for any instructions which may change the stack pointer, traps are placed
 //     at them with the "save-stack-pointer | single-step-after" behaviors.
+//
+// --- Line Steps Of Threads Which Step Together (jj) -------------------------
+// Threads which step together (e.g. the threads of a GPU warp) wait for each
+// other after taking different sides of a branch, in code which compilers
+// attribute to the last line of the other side. A jump out of the first side
+// arrives in the middle of that line's code, which its thread never runs. So,
+// once either line step has built its trap net, each "end-stepping" trap in
+// the middle of a line's code is replaced by traps on the ways out of the rest
+// of that code.
+//
+// If their call frames are all one size, their stack pointer follows call
+// depth alone, and a line step-over places no trap at 'call' instructions.
 
 internal D_TrapNet
 d_trap_net_from_thread__step_over_inst(Arena *arena, D_Entity *thread)
@@ -495,6 +507,12 @@ d_trap_net_from_thread__step_over_line(Arena *arena, D_Entity *thread)
     else if(point->inst_flags & DASM_InstFlag_Call)
     {
       flags |= (D_TrapFlag_SaveStackPointerBefore|D_TrapFlag_SingleStepAfterHit);
+      
+      // jj: omit if frames are all one size - the stack pointer check holds without a save
+      if(fixed_stack_frame_size_from_arch(arch) != 0)
+      {
+        add = 0;
+      }
     }
     
 #if 0 // TODO(rjf): @spoof_stepping
@@ -547,6 +565,12 @@ d_trap_net_from_thread__step_over_line(Arena *arena, D_Entity *thread)
   {
     result.good_line_info = good_line_info;
     result.good_read = good_machine_code;
+  }
+  
+  // jj: threads which step together -> do not end the step in the middle of another line's code
+  if(max_threads_per_step_from_arch(arch) > 1 && good_machine_code)
+  {
+    d_trap_net_extend_through_partial_lines(arena, process, &result);
   }
   
   // rjf: log
@@ -760,6 +784,12 @@ d_trap_net_from_thread__step_into_line(Arena *arena, D_Entity *thread)
   {
     result.good_line_info = good_line_info;
     result.good_read = good_machine_code;
+  }
+  
+  // jj: threads which step together -> do not end the step in the middle of another line's code
+  if(max_threads_per_step_from_arch(arch) > 1 && good_machine_code)
+  {
+    d_trap_net_extend_through_partial_lines(arena, process, &result);
   }
   
   scratch_end(scratch);
@@ -982,6 +1012,129 @@ d_trap_net_from_thread__step_to_exit(Arena *arena, D_Entity *thread)
   return result;
 }
 
+//- jj: partial line expansion
+
+internal void
+d_trap_net_extend_through_partial_lines(Arena *arena, D_Entity *process, D_TrapNet *net)
+{
+  Temp scratch = scratch_begin(&arena, 1);
+  D_TrapList result = {0};
+  
+  //- jj: queue the net's traps
+  typedef struct Task Task;
+  struct Task
+  {
+    Task *next;
+    D_Trap trap;
+  };
+  Task *first_task = 0;
+  Task *last_task = 0;
+  for(D_TrapNode *n = net->traps.first; n != 0; n = n->next)
+  {
+    Task *task = push_array(scratch.arena, Task, 1);
+    task->trap = n->v;
+    SLLQueuePush(first_task, last_task, task);
+  }
+  
+  //- jj: expand traps which end the step in the middle of a line's code; keep all others
+  U64 expanded_vaddrs[16] = {0};
+  U64 expanded_vaddrs_count = 0;
+  for(Task *task = first_task; task != 0; task = task->next)
+  {
+    D_Trap trap = task->trap;
+    B32 expanded = 0;
+    
+    // jj: expanded once already?
+    B32 already_expanded = 0;
+    for EachIndex(expanded_idx, expanded_vaddrs_count)
+    {
+      if(expanded_vaddrs[expanded_idx] == trap.vaddr)
+      {
+        already_expanded = 1;
+        break;
+      }
+    }
+    
+    // jj: trap in the middle of a line's code -> traps on the ways out of the rest of that code
+    if((trap.flags & D_TrapFlag_EndStepping) && !(trap.flags & D_TrapFlag_SingleStepAfterHit) && expanded_vaddrs_count < ArrayCount(expanded_vaddrs) && !already_expanded)
+    {
+      D_Entity *module = d_module_from_process_vaddr(process, trap.vaddr);
+      D_Entity *dbg_path = d_entity_child_from_kind(module, D_EntityKind_DebugInfoPath);
+      DI_Key dbgi_key = d_dbgi_key_from_debug_info_path(dbg_path);
+      U64 trap_voff = d_voff_from_vaddr(module, trap.vaddr);
+      D_LineList lines = d_lines_from_dbgi_key_path_voff(scratch.arena, dbgi_key, dbg_path->string, trap_voff);
+      if(lines.first != 0 && lines.first->v.voff_range.min < trap_voff && trap_voff < lines.first->v.voff_range.max)
+      {
+        Rng1U64 rest_vaddr_rng = r1u64(trap.vaddr, d_vaddr_from_voff(module, lines.first->v.voff_range.max));
+        D_ProcessMemorySlice machine_code_slice = d_process_memory_slice_from_vaddr_range(scratch.arena, process->handle, rest_vaddr_rng, 1, now_time_us()+10000);
+        String8 machine_code = machine_code_slice.data;
+        if(machine_code.size >= dim_1u64(rest_vaddr_rng) && !machine_code_slice.any_byte_bad && !machine_code_slice.stale)
+        {
+          expanded = 1;
+          expanded_vaddrs[expanded_vaddrs_count] = trap.vaddr;
+          expanded_vaddrs_count += 1;
+          D_TrapFlags carried_flags = (trap.flags & D_TrapFlag_IgnoreStackPointerCheck);
+          DASM_CtrlFlowInfo ctrl_flow_info = dasm_ctrl_flow_info_from_arch_vaddr_code(scratch.arena,
+                                                                                      DASM_InstFlag_Branch|
+                                                                                      DASM_InstFlag_UnconditionalJump|
+                                                                                      DASM_InstFlag_Return,
+                                                                                      0,
+                                                                                      module->arch,
+                                                                                      rest_vaddr_rng.min,
+                                                                                      machine_code);
+          
+          // jj: jumps out of the rest => trap @ destination, if we can; single-step & end otherwise
+          for(DASM_CtrlFlowPointNode *n = ctrl_flow_info.exit_points.first; n != 0; n = n->next)
+          {
+            DASM_CtrlFlowPoint *point = &n->v;
+            if(point->jump_dest_vaddr != 0 && contains_1u64(rest_vaddr_rng, point->jump_dest_vaddr)) { continue; }
+            Task *new_task = push_array(scratch.arena, Task, 1);
+            SLLQueuePush(first_task, last_task, new_task);
+            if(point->jump_dest_vaddr != 0)
+            {
+              new_task->trap.flags = D_TrapFlag_EndStepping|carried_flags;
+              new_task->trap.vaddr = point->jump_dest_vaddr;
+            }
+            else
+            {
+              new_task->trap.flags = D_TrapFlag_EndStepping|D_TrapFlag_SingleStepAfterHit|carried_flags;
+              new_task->trap.vaddr = point->vaddr;
+            }
+          }
+          
+          // jj: natural linear flow => trap after the rest
+          Task *end_task = push_array(scratch.arena, Task, 1);
+          SLLQueuePush(first_task, last_task, end_task);
+          end_task->trap.flags = D_TrapFlag_EndStepping|carried_flags;
+          end_task->trap.vaddr = rest_vaddr_rng.max;
+        }
+      }
+    }
+    
+    // jj: not expanded -> keep, unless it is a duplicate
+    if(!expanded)
+    {
+      B32 is_duplicate = 0;
+      for(D_TrapNode *n = result.first; n != 0; n = n->next)
+      {
+        if(n->v.vaddr == trap.vaddr && n->v.flags == trap.flags)
+        {
+          is_duplicate = 1;
+          break;
+        }
+      }
+      if(!is_duplicate)
+      {
+        d_trap_list_push(arena, &result, &trap);
+      }
+    }
+  }
+  
+  //- jj: store
+  net->traps = result;
+  scratch_end(scratch);
+}
+
 ////////////////////////////////
 //~ rjf: Debug Info Lookups
 
@@ -1148,6 +1301,7 @@ d_lines_array_from_dbgi_key_file_path_line_range(Arena *arena, DI_Key dbgi_key, 
       RDI_SourceLineMap *src_line_map = rdi_element_from_name_idx(rdi, SourceLineMaps, src->source_line_map_idx);
       RDI_ParsedSourceLineMap line_map = {0};
       rdi_parsed_from_source_line_map(rdi, src_line_map, &line_map);
+      RDI_ParsedLineTable ptx_line_info = d_ptx_line_table_from_rdi_file_path(rdi, file_path);
       U64 line_idx = 0;
       for(S64 line_num = line_num_range.min;
           line_num <= line_num_range.max;
@@ -1164,6 +1318,12 @@ d_lines_array_from_dbgi_key_file_path_line_range(Arena *arena, DI_Key dbgi_key, 
           RDI_LineTable *line_table = rdi_element_from_name_idx(rdi, LineTables, unit->line_table_idx);
           RDI_ParsedLineTable unit_line_info = {0};
           rdi_parsed_from_line_table(rdi, line_table, &unit_line_info);
+          
+          // jj: file is ptx -> its lines are in its own unit's line table, not that of the unit which owns the address
+          if(ptx_line_info.count != 0)
+          {
+            unit_line_info = ptx_line_info;
+          }
           U64 line_info_idx = rdi_line_info_idx_from_voff(&unit_line_info, base_voff);
           if(unit_line_info.voffs != 0)
           {
@@ -1319,6 +1479,44 @@ d_lines_from_file_path_line_num(Arena *arena, String8 file_path, S64 line_num, U
     list = array.v[0];
   }
   return list;
+}
+
+//- jj: ptx file -> line info
+
+// NOTE(jj): gpu code has two sources: the one which the address map leads to, & the ptx which that was compiled to.
+// the ptx is a unit of its own language, named after its text file, with a line table over the same code.
+
+internal RDI_ParsedLineTable
+d_ptx_line_table_from_rdi_file_path(RDI_Parsed *rdi, String8 file_path)
+{
+  RDI_ParsedLineTable result = {0};
+  RDI_ParsedNameMap units_name_map = {0};
+  rdi_parsed_from_name_map(rdi, rdi_element_from_name_idx(rdi, NameMaps, RDI_NameMapKind_Units), &units_name_map);
+  RDI_NameMapNode *node = rdi_name_map_lookup(rdi, &units_name_map, file_path.str, file_path.size);
+  U32 unit_idxs_count = 0;
+  U32 *unit_idxs = rdi_matches_from_map_node(rdi, node, &unit_idxs_count);
+  for EachIndex(idx, unit_idxs_count)
+  {
+    RDI_Unit *unit = rdi_element_from_name_idx(rdi, Units, unit_idxs[idx]);
+    if(unit->language == RDI_Language_PTX)
+    {
+      rdi_parsed_from_line_table(rdi, rdi_line_table_from_unit(rdi, unit), &result);
+      break;
+    }
+  }
+  return result;
+}
+
+internal S64
+d_ptx_line_num_from_dbgi_key_file_path_voff(DI_Key dbgi_key, String8 file_path, U64 voff)
+{
+  Access *access = access_open();
+  RDI_Parsed *rdi = di_rdi_from_key(access, dbgi_key, 1, 0);
+  RDI_ParsedLineTable line_info = d_ptx_line_table_from_rdi_file_path(rdi, file_path);
+  U64 line_info_idx = rdi_line_info_idx_from_voff(&line_info, voff);
+  S64 result = (line_info_idx < line_info.count ? (S64)line_info.lines[line_info_idx].line_num : 0);
+  access_close(access);
+  return result;
 }
 
 ////////////////////////////////
@@ -1999,6 +2197,69 @@ d_tick(Arena *arena, D_TargetArray *targets, D_BreakpointArray *breakpoints, D_P
             }
           }
         }break;
+        case D_CmdKind_FocusGpuThread:
+        {
+          D_Entity *selected_thread = d_entity_from_handle(params->thread);
+          D_Entity *process = d_entity_from_handle(params->process);
+          if(process == &d_entity_nil)
+          {
+            process = d_entity_ancestor_from_kind(selected_thread, D_EntityKind_Process);
+          }
+          
+          // jj: unpack coordinates: block index, then thread index, each with as many dimensions as were given
+          U8 coord_splits[] = {' ', ',', '(', ')'};
+          String8List coord_strings = str8_split(scratch.arena, params->string, coord_splits, ArrayCount(coord_splits), 0);
+          U64 coord_dims = coord_strings.node_count/2;
+          B32 coords_good = (coord_strings.node_count == 2 || coord_strings.node_count == 4 || coord_strings.node_count == 6);
+          U32 coords[6] = {0};
+          U64 coord_idx = 0;
+          for EachNode(n, String8Node, coord_strings.first)
+          {
+            coords_good = (coords_good && str8_is_integer(n->string, 10));
+            if(coords_good)
+            {
+              coords[(coord_idx/coord_dims)*3 + coord_idx%coord_dims] = (U32)u64_from_str8(n->string, 10);
+            }
+            coord_idx += 1;
+          }
+          
+          // jj: thread is named by its coordinates if any were given, or else by where its register block is
+          B32 by_coords = (params->string.size != 0);
+          if(process == &d_entity_nil)
+          {
+            log_user_error(s("Must have a selected process to switch GPU threads."));
+          }
+          else if(d_ctrl_targets_running())
+          {
+            log_user_error(s("Must halt before switching GPU threads."));
+          }
+          else if(by_coords ? !coords_good : params->vaddr == 0)
+          {
+            log_user_error(s("Must have a block index, then a thread index, to switch GPU threads."));
+          }
+          else
+          {
+            D_Msg *msg = d_msg_list_push(scratch.arena, &ctrl_msgs);
+            msg->kind           = D_MsgKind_FocusGpuThread;
+            msg->entity         = selected_thread->handle;
+            msg->parent         = process->handle;
+            if(!by_coords)
+            {
+              msg->gpu_regs_vaddr = params->vaddr;
+            }
+            else
+            {
+              msg->gpu_block_idx.x  = coords[0];
+              msg->gpu_block_idx.y  = coords[1];
+              msg->gpu_block_idx.z  = coords[2];
+              msg->gpu_thread_idx.x = coords[3];
+              msg->gpu_thread_idx.y = coords[4];
+              msg->gpu_thread_idx.z = coords[5];
+            }
+            MemoryCopyArray(msg->exception_code_filters, exception_code_filters);
+            msg->auto_download_debug_info = auto_download_debug_info;
+          }
+        }break;
         case D_CmdKind_Halt:
         if(d_ctrl_targets_running())
         {
@@ -2028,6 +2289,13 @@ d_tick(Arena *arena, D_TargetArray *targets, D_BreakpointArray *breakpoints, D_P
             arch_reg_block_write_ip(arch_info, block, vaddr);
             B32 result = d_thread_write_reg_block(thread->handle, block);
             (void)result;
+            
+            // jj: a gpu thread only takes writes of its general purpose registers
+            switch(thread->arch)
+            {
+              default:{}break;
+              case Arch_cuda:{log_user_error(s("A GPU thread cannot be moved to another instruction."));}break;
+            }
           }
         }break;
         

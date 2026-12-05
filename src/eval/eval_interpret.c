@@ -298,6 +298,12 @@ e_interpret(String8 bytecode)
       case E_IRExtKind_SetSpace:
       {
         MemoryCopy(&selected_space, &imm, sizeof(selected_space));
+        
+        // jj: the thread's register space -> wherever this interpretation takes registers from
+        if(e_space_match(selected_space, e_base_ctx->thread_reg_space))
+        {
+          selected_space = e_interpret_ctx->reg_space;
+        }
       }break;
       case E_IRExtKind_SetBaseOff:
       {

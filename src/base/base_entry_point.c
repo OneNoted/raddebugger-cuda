@@ -86,6 +86,9 @@ main_thread_base_entry_point(int arguments_count, char **arguments)
 #if defined(DEMON_H) && !defined(DMN_INIT_MANUAL)
   dmn_init();
 #endif
+#if defined(CUDA_DISASM_H) && !defined(CUDA_DASM_INIT_MANUAL)
+  cuda_dasm_init();
+#endif
 #if defined(DBG_ENGINE_CORE_H) && !defined(D_INIT_MANUAL)
   d_init();
 #endif

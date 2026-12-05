@@ -584,6 +584,12 @@ rd_code_view_build(Arena *arena, RD_CodeViewState *cv, RD_CodeViewBuildFlags fla
               String8 file_checksum = file_checksums[n->v.checksum_kind];
               String8 file_checksum_expected = n->v.checksum_value;
               matches_file = str8_match(file_checksum, file_checksum_expected, 0);
+              
+              // jj: line info has no checksum -> it matches no file by checksum, rather than every file
+              if(file_checksum_expected.size == 0)
+              {
+                matches_file = 0;
+              }
             }
             if(!matches_file) for(String8Node *override_n = file_path_possible_overrides.first;
                                   override_n != 0;
@@ -601,6 +607,13 @@ rd_code_view_build(Arena *arena, RD_CodeViewState *cv, RD_CodeViewBuildFlags fla
               d_entity_list_push(scratch.arena, &code_slice_params.line_ips[slice_line_idx], thread);
             }
           }
+        }
+        
+        // jj: file is the ptx of the thread's code -> thread maps to a line of it too, by the ptx's own line table
+        S64 ptx_line_num = d_ptx_line_num_from_dbgi_key_file_path_voff(dbgi_key, file_path, rip_voff);
+        if(visible_line_num_range.min <= ptx_line_num && ptx_line_num <= visible_line_num_range.max)
+        {
+          d_entity_list_push(scratch.arena, &code_slice_params.line_ips[ptx_line_num-visible_line_num_range.min], thread);
         }
       }
     }
@@ -1468,6 +1481,16 @@ rd_watch_row_info_from_row(Arena *arena, EV_Row *row)
     }
     
     ////////////////////////////
+    //- jj: @watch_row_build_cells gpu kernels, code locations, & threads
+    //
+    else if(row->eval.space.kind == RD_EvalSpaceKind_MetaGpuThreads)
+    {
+      rd_watch_cell_list_push_new(arena, &info.cells, RD_WatchCellKind_Eval, row->eval,
+                                  .flags = RD_WatchCellFlag_Button|RD_WatchCellFlag_Indented,
+                                  .pct = 1.f);
+    }
+    
+    ////////////////////////////
     //- rjf: @watch_row_build_cells unattached processes
     //
     else if(row->eval.space.kind == RD_EvalSpaceKind_MetaUnattachedProcess &&
@@ -2095,6 +2118,31 @@ rd_info_from_watch_row_cell(Arena *arena, EV_Row *row, EV_StringFlags string_fla
             {
               string_params.radix = 16;
             }
+            if(cell->eval.space.kind == D_EvalSpaceKind_Entity &&
+               cell->eval.irtree.mode == E_Mode_Offset) switch(rd_ctrl_entity_from_eval_space(cell->eval.space)->arch)
+            {
+              default:{}break;
+              case Arch_cuda:
+              {
+                // jj: coordinate registers read as numbers
+                CUDA_RegCode coord_reg_codes[] = {CUDA_RegCode_threadIdx, CUDA_RegCode_blockIdx, CUDA_RegCode_blockDim, CUDA_RegCode_gridDim};
+                for EachElement(idx, coord_reg_codes)
+                {
+                  Rng1U16 reg_rng = cuda_reg_code_rng_table[coord_reg_codes[idx]];
+                  if(reg_rng.min <= cell->eval.value.u64 && cell->eval.value.u64 < reg_rng.max)
+                  {
+                    string_params.radix = 10;
+                    break;
+                  }
+                }
+                
+                // jj: so do variables which live in registers
+                if(e_type_key_unwrap(cell->eval.irtree.type_key, E_TypeUnwrapFlag_Lenses).kind == E_TypeKeyKind_Ext)
+                {
+                  string_params.radix = 10;
+                }
+              }break;
+            }
           }
           
           // rjf: determine if code
@@ -2191,6 +2239,12 @@ rd_info_from_watch_row_cell(Arena *arena, EV_Row *row, EV_StringFlags string_fla
           result.eval_fstrs = eval_fstrs;
         }
       }
+    }break;
+    
+    //- jj: gpu kernels, code locations, & threads
+    case RD_EvalSpaceKind_MetaGpuThreads:
+    {
+      result.expr_fstrs = rd_title_fstrs_from_gpu_row(arena, rd_ctrl_entity_from_eval_space(cell->eval.space), cell->eval.value.u128.u64[0]);
     }break;
     
     //- rjf: unattached processes
@@ -2430,6 +2484,7 @@ RD_VIEW_UI_FUNCTION_DEF(text)
                 {}break;
                 case RDI_Language_C:        {rd_regs()->lang_kind = TXT_LangKind_C;}break;
                 case RDI_Language_CPlusPlus:{rd_regs()->lang_kind = TXT_LangKind_CPlusPlus;}break;
+                case RDI_Language_PTX:      {rd_regs()->lang_kind = TXT_LangKind_DisasmX64Intel;}break;
               }
             }
             break;
@@ -2714,6 +2769,31 @@ RD_VIEW_UI_FUNCTION_DEF(disasm)
   //
   B32 auto_selected = 0;
   E_Space auto_space = {0};
+  
+  //- jj: looking at gpu code -> snap to the look address, but not to before its module (gpu code is not page-aligned; nothing readable precedes it)
+  if(eval.expr == &e_expr_nil)
+  {
+    B32 is_temp_look = (dv->temp_look_vaddr != 0 && dv->temp_look_run_gen == d_run_gen());
+    D_Entity *look_process = d_entity_from_handle(is_temp_look ? dv->temp_look_process : rd_regs()->process);
+    U64 look_vaddr = is_temp_look ? dv->temp_look_vaddr : d_cached_rip_from_thread_unwind(d_entity_from_handle(rd_regs()->thread), rd_regs()->unwind_count);
+    D_Entity *look_module = d_module_from_process_vaddr(look_process, look_vaddr);
+    switch(look_module->arch)
+    {
+      default:{}break;
+      case Arch_cuda:
+      {
+        auto_selected = 1;
+        auto_space = rd_eval_space_from_ctrl_entity(look_process, D_EvalSpaceKind_Entity);
+        eval = e_eval_from_stringf("0x%I64x", Max(look_vaddr & ~(0x1000ull - 1), look_module->vaddr_range.min));
+        
+        // jj: just opened -> go to the look address
+        if(cv->initial_center)
+        {
+          dv->goto_vaddr = look_vaddr;
+        }
+      }break;
+    }
+  }
   if(eval.expr == &e_expr_nil)
   {
     if(dv->temp_look_vaddr != 0 && dv->temp_look_run_gen == d_run_gen())
@@ -2782,6 +2862,7 @@ RD_VIEW_UI_FUNCTION_DEF(disasm)
     {
       if(arch == Arch_Null) { arch = space_entity->arch; }
       dasm_module = d_module_from_process_vaddr(space_entity, range.min);
+      if(dasm_module->arch != Arch_Null) { arch = dasm_module->arch; }
       D_Entity *dbg_path = d_entity_child_from_kind(dasm_module, D_EntityKind_DebugInfoPath);
       dbgi_path = dbg_path->string;
       dbgi_key = d_dbgi_key_from_debug_info_path(dbg_path);
@@ -2917,6 +2998,70 @@ RD_VIEW_UI_FUNCTION_DEF(disasm)
   dv->mark = rd_regs()->mark;
   
   access_close(access);
+  scratch_end(scratch);
+}
+
+////////////////////////////////
+//~ jj: ptx @view_hook_impl
+
+RD_VIEW_UI_FUNCTION_DEF(ptx)
+{
+  Temp scratch = scratch_begin(0, 0);
+  
+  //////////////////////////////
+  //- jj: selected thread's location -> its module's ptx, & the line of that
+  //
+  D_Entity *thread = d_entity_from_handle(rd_regs()->thread);
+  D_Entity *process = d_entity_ancestor_from_kind(thread, D_EntityKind_Process);
+  U64 rip_vaddr = d_cached_rip_from_thread_unwind(thread, rd_regs()->unwind_count);
+  U64 last_inst_on_unwound_rip_vaddr = rip_vaddr - !!rd_regs()->unwind_count;
+  D_Entity *module = d_module_from_process_vaddr(process, last_inst_on_unwound_rip_vaddr);
+  DI_Key dbgi_key = d_dbgi_key_from_module(module);
+  String8 file_path = {0};
+  U64 voff = d_voff_from_vaddr(module, last_inst_on_unwound_rip_vaddr);
+  S64 line_num = 0;
+  {
+    Access *access = access_open();
+    RDI_Parsed *rdi = di_rdi_from_key(access, dbgi_key, 0, 0);
+    U64 units_count = 0;
+    RDI_Unit *units = rdi_table_from_name(rdi, Units, &units_count);
+    for EachIndex(idx, units_count)
+    {
+      if(units[idx].language == RDI_Language_PTX)
+      {
+        RDI_Line line = rdi_line_from_line_table_voff(rdi, rdi_line_table_from_unit(rdi, &units[idx]), voff);
+        if(line.file_idx == 0) { continue; }
+        file_path = str8_copy(scratch.arena, str8_from_rdi_string_idx(rdi, units[idx].unit_name_string_idx));
+        line_num = line.line_num;
+        break;
+      }
+    }
+    access_close(access);
+  }
+  
+  //////////////////////////////
+  //- jj: another thread or frame was selected, or the thread moved or was run -> snap to its line
+  //
+  U64 location[] = {thread->handle.entity_id, rd_regs()->unwind_count, rip_vaddr, d_run_gen()};
+  U64 location_hash = u64_hash_from_str8(str8_array_fixed(location));
+  if(line_num != 0 && location_hash != rd_view_setting_value_from_name(s("followed")).u64)
+  {
+    rd_store_view_param_u64(s("followed"), location_hash);
+    rd_cmd(RD_CmdKind_GoToLine, .line_num = (U64)line_num);
+    rd_cmd(RD_CmdKind_ContainCursor);
+  }
+  
+  //////////////////////////////
+  //- jj: build as text
+  //
+  if(line_num != 0)
+  {
+    RD_VIEW_UI_FUNCTION_NAME(text)(e_eval_from_string(rd_eval_string_from_file_path(scratch.arena, file_path)), rect);
+  }
+  else UI_WidthFill UI_HeightFill UI_TagF("weak") UI_TextAlignment(UI_TextAlign_Center)
+  {
+    ui_label(str8_lit("Shows the PTX which the selected GPU thread's code was compiled to, if that was built with debug info or line info."));
+  }
   scratch_end(scratch);
 }
 
@@ -5139,6 +5284,903 @@ RD_VIEW_UI_FUNCTION_DEF(bitmap)
   rd_store_view_param_f32(str8_lit("y"), view_center_pos.y);
   
   access_close(access);
+  scratch_end(scratch);
+}
+
+////////////////////////////////
+//~ jj: gpu_map @view_hook_impl
+//
+// NOTE(jj): one texel per gpu thread, tiled by block. a tile is shaped as its
+// block is (1d blocks wrap into a near-square), with one texel between tiles.
+
+typedef struct RD_GpuMapBlock RD_GpuMapBlock;
+struct RD_GpuMapBlock
+{
+  CUDA_Dim3 block_idx;
+  U64 first_warp_idx;
+  U64 warp_count;
+};
+
+typedef struct RD_GpuMapLayout RD_GpuMapLayout;
+struct RD_GpuMapLayout
+{
+  CUDA_Dim3 grid_dim;
+  RD_GpuMapBlock *blocks;
+  U64 blocks_count;
+  U64 threads_per_block;
+  B32 is_by_block_idx;
+  
+  // jj: texels per block, blocks per row & column, texels of the image
+  Vec2S32 tile_dim;
+  Vec2S32 tiles_dim;
+  Vec2S32 image_dim;
+};
+
+typedef struct RD_GpuMapCell RD_GpuMapCell;
+struct RD_GpuMapCell
+{
+  CUDA_InfoWarp *warp;
+  U32 ln;
+  B32 good;
+  E_Value value;
+  F64 number;
+};
+
+typedef struct RD_GpuMapViewState RD_GpuMapViewState;
+struct RD_GpuMapViewState
+{
+  U64 kernel_idx;
+  F32 zoom;
+  Vec2F32 view_center_pos;
+};
+
+//- jj: gpu map helpers
+
+internal Vec2S32
+rd_gpu_map_tile_from_block(RD_GpuMapLayout *layout, U64 block_ordinal)
+{
+  Vec2S32 result = {0};
+  if(layout->is_by_block_idx)
+  {
+    CUDA_Dim3 block_idx = layout->blocks[block_ordinal].block_idx;
+    result.x = (S32)block_idx.x;
+    result.y = (S32)(block_idx.y + block_idx.z*layout->grid_dim.y);
+  }
+  else
+  {
+    result.x = (S32)(block_ordinal % (U64)layout->tiles_dim.x);
+    result.y = (S32)(block_ordinal / (U64)layout->tiles_dim.x);
+  }
+  return result;
+}
+
+internal Vec2S32
+rd_gpu_map_texel_from_thread(RD_GpuMapLayout *layout, U64 block_ordinal, U64 thread_linear_idx)
+{
+  Vec2S32 result = {0};
+  Vec2S32 tile = rd_gpu_map_tile_from_block(layout, block_ordinal);
+  result.x = 1 + tile.x*(layout->tile_dim.x + 1) + (S32)(thread_linear_idx % (U64)layout->tile_dim.x);
+  result.y = 1 + tile.y*(layout->tile_dim.y + 1) + (S32)(thread_linear_idx / (U64)layout->tile_dim.x);
+  return result;
+}
+
+internal Vec4F32
+rd_gpu_map_color_from_vaddr(U64 vaddr)
+{
+  F32 hue = (F32)(((vaddr >> 4) * 2654435761ull) & 0xffff) / 65536.f;
+  Vec3F32 rgb = rgb_from_hsv(v3f32(hue, 0.55f, 0.90f));
+  Vec4F32 result = v4f32(rgb.x, rgb.y, rgb.z, 1.f);
+  return result;
+}
+
+internal Vec4F32
+rd_gpu_map_color_from_unit_value(F32 t)
+{
+  local_persist Vec3F32 stops[] =
+  {
+    {0.267f, 0.005f, 0.329f},
+    {0.229f, 0.322f, 0.546f},
+    {0.128f, 0.567f, 0.551f},
+    {0.369f, 0.789f, 0.383f},
+    {0.993f, 0.906f, 0.144f},
+  };
+  F32 f = Clamp(0.f, t, 1.f)*(ArrayCount(stops)-1);
+  U64 idx = Min((U64)f, ArrayCount(stops)-2);
+  Vec3F32 rgb = mix_3f32(stops[idx], stops[idx+1], f - (F32)idx);
+  Vec4F32 result = v4f32(rgb.x, rgb.y, rgb.z, 1.f);
+  return result;
+}
+
+EV_EXPAND_RULE_INFO_FUNCTION_DEF(gpu_map)
+{
+  EV_ExpandInfo info = {0};
+  info.row_count = 16;
+  info.single_item = 1;
+  return info;
+}
+
+RD_VIEW_UI_FUNCTION_DEF(gpu_map)
+{
+  Temp scratch = scratch_begin(0, 0);
+  RD_GpuMapViewState *state = rd_view_state(RD_GpuMapViewState);
+  
+  //////////////////////////////
+  //- jj: pick process: selected one if it has gpu state, otherwise first which does
+  //
+  D_Entity *process = d_entity_from_handle(rd_regs()->process);
+  CUDA_InfoHeader header = rd_gpu_info_header_from_process(process);
+  if(header.magic == 0)
+  {
+    process = &d_entity_nil;
+    D_EntityArray processes = d_entity_array_from_kind(D_EntityKind_Process);
+    for EachIndex(idx, processes.count)
+    {
+      header = rd_gpu_info_header_from_process(processes.v[idx]);
+      if(header.magic != 0)
+      {
+        process = processes.v[idx];
+        break;
+      }
+    }
+  }
+  
+  //////////////////////////////
+  //- jj: unpack mode: expression -> value mode, in the selected gpu thread's block
+  //
+  B32 value_mode = (eval.string.size != 0 && eval.bytecode.size != 0);
+  String8 expr_string = (eval.expr->kind == E_ExprKind_Call && eval.expr->first->next != &e_expr_nil) ? e_string_from_expr(scratch.arena, eval.expr->first->next, str8_zero()) : eval.string;
+  D_Entity *thread = d_entity_from_handle(rd_regs()->thread);
+  CUDA_RegBlock *thread_regs = 0;
+  if(value_mode && d_process_from_entity(thread) == process && rd_regs()->unwind_count == 0) switch(thread->arch)
+  {
+    default:{}break;
+    case Arch_cuda:{thread_regs = (CUDA_RegBlock *)d_cached_reg_block_from_thread(scratch.arena, thread->handle);}break;
+  }
+  
+  //////////////////////////////
+  //- jj: read kernels & locations
+  //
+  U64 kernels_count = header.is_suspended ? header.kernel_count : 0;
+  U64 groups_count = header.is_suspended ? header.group_count : 0;
+  CUDA_InfoKernel *kernels = push_array(scratch.arena, CUDA_InfoKernel, kernels_count);
+  CUDA_InfoGroup *groups = push_array(scratch.arena, CUDA_InfoGroup, groups_count);
+  if(!rd_gpu_info_read(process, cuda_info_addr_make(CUDA_InfoTable_Kernels, 0), kernels, sizeof(CUDA_InfoKernel)*kernels_count))
+  {
+    kernels_count = 0;
+  }
+  if(!rd_gpu_info_read(process, cuda_info_addr_make(CUDA_InfoTable_Groups, 0), groups, sizeof(CUDA_InfoGroup)*groups_count))
+  {
+    groups_count = 0;
+  }
+  
+  //////////////////////////////
+  //- jj: pick kernel: the selected gpu thread's in value mode, otherwise the one picked in the legend
+  //
+  U64 kernel_idx = (state->kernel_idx < kernels_count) ? state->kernel_idx : 0;
+  if(thread_regs != 0) for EachIndex(idx, kernels_count)
+  {
+    if(kernels[idx].grid_id == thread_regs->grid_id && kernels[idx].dev == thread_regs->dev)
+    {
+      kernel_idx = idx;
+      break;
+    }
+  }
+  CUDA_InfoKernel kernel = {0};
+  if(kernel_idx < kernels_count)
+  {
+    kernel = kernels[kernel_idx];
+  }
+  CUDA_Dim3 grid_dim = {Max(kernel.grid_dim.x, 1), Max(kernel.grid_dim.y, 1), Max(kernel.grid_dim.z, 1)};
+  CUDA_Dim3 block_dim = {Max(kernel.block_dim.x, 1), Max(kernel.block_dim.y, 1), Max(kernel.block_dim.z, 1)};
+  U64 grid_dim_count = rd_gpu_dim_count_from_extent(grid_dim);
+  U64 block_dim_count = rd_gpu_dim_count_from_extent(block_dim);
+  
+  //////////////////////////////
+  //- jj: read kernel's warps
+  //
+  U64 warps_count = Min(kernel.warp_count, header.warp_count);
+  CUDA_InfoWarp *warps = push_array(scratch.arena, CUDA_InfoWarp, warps_count);
+  if(!rd_gpu_info_read(process, cuda_info_addr_make(CUDA_InfoTable_Warps, kernel.first_warp_idx*sizeof(CUDA_InfoWarp)), warps, sizeof(CUDA_InfoWarp)*warps_count))
+  {
+    warps_count = 0;
+  }
+  U64 warps_thread_count = 0;
+  for EachIndex(idx, warps_count)
+  {
+    warps_thread_count += count_bits_set32(warps[idx].valid_lanes);
+  }
+  
+  B32 data_is_complete = (warps_thread_count == kernel.thread_count && kernel.thread_count != 0);
+  B32 is_loading = (header.is_suspended && header.kernel_count != 0 && !data_is_complete);
+  
+  //////////////////////////////
+  //- jj: split view: canvas on the left, legend on the right
+  //
+  Vec2F32 view_dim = dim_2f32(rect);
+  F32 legend_width = floor_f32(Min(ui_top_font_size()*34.f, view_dim.x*0.45f));
+  Rng2F32 canvas_rect = r2f32p(0, 0, Max(view_dim.x - legend_width, 1.f), view_dim.y);
+  Rng2F32 legend_rect = r2f32p(canvas_rect.x1, 0, view_dim.x, view_dim.y);
+  Vec2F32 canvas_dim = dim_2f32(canvas_rect);
+  
+  //////////////////////////////
+  //- jj: warps -> layout
+  //
+  RD_GpuMapLayout layout = {0};
+  if(data_is_complete)
+  {
+    //- jj: warps -> blocks; warps are ordered by block
+    layout.blocks = push_array(scratch.arena, RD_GpuMapBlock, warps_count);
+    for EachIndex(warp_idx, warps_count)
+    {
+      RD_GpuMapBlock *block = (layout.blocks_count != 0) ? &layout.blocks[layout.blocks_count-1] : 0;
+      if(block == 0 || !MemoryMatchStruct(&block->block_idx, &warps[warp_idx].block_idx))
+      {
+        block = &layout.blocks[layout.blocks_count];
+        layout.blocks_count += 1;
+        block->block_idx      = warps[warp_idx].block_idx;
+        block->first_warp_idx = warp_idx;
+      }
+      block->warp_count += 1;
+    }
+    
+    //- jj: block shape -> tile shape
+    // NOTE(jj): a block has 1024 threads at most; a kernel whose shape is not known reports a huge one.
+    layout.threads_per_block = Min((U64)block_dim.x*block_dim.y*block_dim.z, 1024);
+    if(block_dim.y*block_dim.z > 1)
+    {
+      layout.tile_dim.x = (S32)block_dim.x;
+      layout.tile_dim.y = (S32)(block_dim.y*block_dim.z);
+    }
+    else
+    {
+      S32 width = 1;
+      for(;(U64)width*width < layout.threads_per_block; width *= 2) {}
+      layout.tile_dim.x = width;
+      layout.tile_dim.y = (S32)((layout.threads_per_block + width - 1)/width);
+    }
+    
+    //- jj: place tiles by block index if most of a 2d/3d grid is on the device
+    U64 grid_blocks_count = (U64)grid_dim.x*grid_dim.y*grid_dim.z;
+    U64 grid_blocks_limit = 65536;
+    layout.grid_dim = grid_dim;
+    layout.is_by_block_idx = (grid_dim.y*grid_dim.z > 1 && layout.blocks_count*4 >= grid_blocks_count && grid_blocks_count <= grid_blocks_limit);
+    if(layout.is_by_block_idx)
+    {
+      layout.tiles_dim.x = (S32)grid_dim.x;
+      layout.tiles_dim.y = (S32)(grid_dim.y*grid_dim.z);
+    }
+    
+    //- jj: otherwise pack in block order, into an image about as wide as the view
+    else
+    {
+      F32 tile_aspect = (F32)(layout.tile_dim.x + 1)/(F32)(layout.tile_dim.y + 1);
+      F32 view_aspect = canvas_dim.x/Max(canvas_dim.y, 1.f);
+      F32 ideal_per_row = sqrt_f32((F32)layout.blocks_count * Max(view_aspect, 0.1f) / tile_aspect);
+      S32 per_row = (S32)(ideal_per_row + 0.5f);
+      per_row = Clamp(1, per_row, (S32)layout.blocks_count);
+      layout.tiles_dim.x = per_row;
+      layout.tiles_dim.y = (S32)((layout.blocks_count + per_row - 1)/per_row);
+    }
+    layout.image_dim.x = layout.tiles_dim.x*(layout.tile_dim.x + 1) + 1;
+    layout.image_dim.y = layout.tiles_dim.y*(layout.tile_dim.y + 1) + 1;
+  }
+  
+  //////////////////////////////
+  //- jj: value mode: evaluate expression in each thread of the selected thread's block
+  //
+  RD_GpuMapCell *cells = 0;
+  RD_GpuMapCell *min_cell = 0;
+  RD_GpuMapCell *max_cell = 0;
+  U64 cells_good_count = 0;
+  U64 cells_elsewhere_count = 0;
+  E_Eval number_eval = eval;
+  EV_StringParams string_params = {.flags = EV_StringFlag_ReadOnlyDisplayRules|rd_state->eval_viz_base_string_flags, .radix = 10};
+  if(value_mode && thread_regs != 0 && data_is_complete)
+  {
+    //- jj: selected thread -> block
+    RD_GpuMapBlock *block = 0;
+    for EachIndex(idx, layout.blocks_count)
+    {
+      if(MemoryMatchStruct(&layout.blocks[idx].block_idx, &thread_regs->blockIdx))
+      {
+        block = &layout.blocks[idx];
+        break;
+      }
+    }
+    
+    //- jj: unpack type
+    E_TypeKey type_key = e_type_key_unwrap(eval.irtree.type_key, E_TypeUnwrapFlag_AllDecorative);
+    E_TypeKind type_kind = e_type_kind_from_key(type_key);
+    U64 type_size = e_type_byte_size_from_key(type_key);
+    B32 type_is_float = (type_kind == E_TypeKind_F32 || type_kind == E_TypeKind_F64);
+    B32 type_is_number = (0 < type_size && type_size <= 8 && (type_is_float || type_kind == E_TypeKind_Bool || e_type_kind_is_integer(type_kind) || e_type_kind_is_pointer_or_ref(type_kind)));
+    number_eval.irtree.type_key = type_key;
+    number_eval.irtree.mode = E_Mode_Value;
+    string_params.min_digits = type_is_float ? 6 : 0;
+    
+    //- jj: evaluate in each thread of the block; a variable can be somewhere else at each instruction -> compiled once per location in the selected thread's procedure
+    if(block != 0 && type_is_number)
+    {
+      typedef struct LocationCode LocationCode;
+      struct LocationCode
+      {
+        U64 vaddr;
+        String8 bytecode;
+        E_Mode mode;
+      };
+      LocationCode location_codes[64] = {0};
+      U64 location_codes_count = 0;
+      RDI_Parsed *rdi = e_base_ctx->primary_dbg_info->rdi;
+      Rng1U64 module_vaddr_range = e_base_ctx->primary_module->vaddr_range;
+      RDI_Symbol *procedure = rdi_procedure_from_voff(rdi, e_base_ctx->thread_ip_voff);
+      E_IRTreeAndType parent_irtree = e_irtree_from_key(eval.parent_key);
+      U64 restore_ip_voff = e_base_ctx->thread_ip_voff;
+      E_String2NumMap *restore_locals_map = e_ir_ctx->locals_map;
+      E_String2NumMap *restore_member_map = e_ir_ctx->member_map;
+      E_Space restore_reg_space = e_interpret_ctx->reg_space;
+      E_Space lane_reg_space = rd_eval_space_from_ctrl_entity(process, RD_EvalSpaceKind_GpuThreadRegs);
+      cells = push_array(scratch.arena, RD_GpuMapCell, layout.threads_per_block);
+      for EachIndex(warp_idx, block->warp_count)
+      {
+        CUDA_InfoWarp *warp = &warps[block->first_warp_idx + warp_idx];
+        U64 base_linear_idx = cuda_linear_idx_from_dim3(warp->base_thread_idx, block_dim);
+        for EachIndex(ln, CUDA_MAX_LANES_PER_WARP)
+        {
+          if(!(warp->valid_lanes & (1u<<ln)) || base_linear_idx + ln >= layout.threads_per_block) { continue; }
+          RD_GpuMapCell *cell = &cells[base_linear_idx + ln];
+          cell->warp = warp;
+          cell->ln = (U32)ln;
+          
+          // jj: location -> compiled expression
+          U64 vaddr = (warp->lane_group_idxs[ln] < groups_count) ? groups[warp->lane_group_idxs[ln]].vaddr : 0;
+          LocationCode *location_code = 0;
+          for EachIndex(idx, location_codes_count)
+          {
+            if(location_codes[idx].vaddr == vaddr)
+            {
+              location_code = &location_codes[idx];
+              break;
+            }
+          }
+          if(location_code == 0 && location_codes_count < ArrayCount(location_codes))
+          {
+            U64 voff = vaddr - module_vaddr_range.min;
+            location_code = &location_codes[location_codes_count];
+            location_codes_count += 1;
+            location_code->vaddr = vaddr;
+            if(vaddr == thread_regs->pc)
+            {
+              location_code->bytecode = eval.bytecode;
+              location_code->mode = eval.irtree.mode;
+            }
+            else if(contains_1u64(module_vaddr_range, vaddr) && rdi_procedure_from_voff(rdi, voff) == procedure)
+            {
+              e_base_ctx->thread_ip_voff = voff;
+              e_ir_ctx->locals_map = d_cached_locals_map_from_dbgi_key_voff(e_base_ctx->primary_dbg_info->dbgi_key, voff);
+              e_ir_ctx->member_map = d_cached_member_map_from_dbgi_key_voff(e_base_ctx->primary_dbg_info->dbgi_key, voff);
+              E_IRTreeAndType irtree = e_push_irtree_and_type_from_expr(scratch.arena, &parent_irtree, &e_default_identifier_resolution_rule, 0, 0, eval.expr);
+              if(irtree.msgs.max_kind == E_MsgKind_Null && e_type_key_match(e_type_key_unwrap(irtree.type_key, E_TypeUnwrapFlag_AllDecorative), type_key))
+              {
+                E_OpList oplist = e_oplist_from_irtree(scratch.arena, irtree.root);
+                location_code->bytecode = e_bytecode_from_oplist(scratch.arena, &oplist);
+                location_code->mode = irtree.mode;
+              }
+              e_base_ctx->thread_ip_voff = restore_ip_voff;
+              e_ir_ctx->locals_map = restore_locals_map;
+              e_ir_ctx->member_map = restore_member_map;
+            }
+          }
+          
+          // jj: no compiled expression -> thread is in other code
+          if(location_code == 0 || location_code->bytecode.size == 0)
+          {
+            cells_elsewhere_count += 1;
+          }
+          
+          // jj: otherwise interpret, with this thread's registers in place of the selected thread's
+          else
+          {
+            lane_reg_space.u64s[2] = cuda_regs_vaddr_from_warp_ln(warp->regs_vaddr, ln);
+            e_interpret_ctx->reg_space = lane_reg_space;
+            E_Interpretation interpretation = e_interpret(location_code->bytecode);
+            E_Eval lane_eval = eval;
+            lane_eval.irtree.mode = location_code->mode;
+            lane_eval.value = interpretation.value;
+            lane_eval.space = interpretation.space;
+            lane_eval.code  = interpretation.code;
+            lane_eval = e_value_eval_from_eval(lane_eval);
+            is_loading = (is_loading || lane_eval.code == E_InterpretationCode_BadRegRead);
+            
+            // jj: value -> number
+            if(lane_eval.code == E_InterpretationCode_Good && lane_eval.irtree.mode == E_Mode_Value)
+            {
+              U64 extend_shift = 64 - type_size*8;
+              cell->good = 1;
+              cell->value = lane_eval.value;
+              cell->number = (type_kind == E_TypeKind_F32      ? (F64)cell->value.f32 :
+                              type_kind == E_TypeKind_F64      ? cell->value.f64 :
+                              e_type_kind_is_signed(type_kind) ? (F64)((S64)(cell->value.u64 << extend_shift) >> extend_shift) :
+                              (F64)((cell->value.u64 << extend_shift) >> extend_shift));
+              min_cell = (min_cell == 0 || cell->number < min_cell->number) ? cell : min_cell;
+              max_cell = (max_cell == 0 || cell->number > max_cell->number) ? cell : max_cell;
+              cells_good_count += 1;
+            }
+          }
+        }
+      }
+      e_interpret_ctx->reg_space = restore_reg_space;
+    }
+  }
+  if(is_loading)
+  {
+    rd_store_view_loading_info(1, 0, 0);
+  }
+  
+  //////////////////////////////
+  //- jj: map mode: layout -> texture
+  //
+  R_Handle texture = {0};
+  S32 image_dim_limit = 16384;
+  if(!value_mode && data_is_complete && layout.image_dim.x <= image_dim_limit && layout.image_dim.y <= image_dim_limit)
+  {
+    //- jj: tables' contents, kernel, & tile arrangement -> cached texture; contents, not generation: each page arrives on its own, & can be a stop behind for a frame
+    struct
+    {
+      D_Handle process;
+      U128 warps_hash;
+      U128 groups_hash;
+      U64 grid_id;
+      U64 kernel_idx;
+      Vec2S32 tile_dim;
+      Vec2S32 tiles_dim;
+    }
+    key = {process->handle, u128_hash_from_str8(str8((U8 *)warps, sizeof(CUDA_InfoWarp)*warps_count)), u128_hash_from_str8(str8((U8 *)groups, sizeof(CUDA_InfoGroup)*groups_count)), kernel.grid_id, kernel_idx, layout.tile_dim, layout.tiles_dim};
+    U128 hash = u128_hash_from_str8(str8_struct(&key));
+    RD_BitmapTopology topology = {v2s16((S16)layout.image_dim.x, (S16)layout.image_dim.y), R_Tex2DFormat_RGBA8};
+    U64 slot_idx = hash.u64[1]%rd_state->bitmap_cache_slots_count;
+    RD_BitmapCacheSlot *slot = &rd_state->bitmap_cache_slots[slot_idx];
+    B32 found = 0;
+    for(RD_BitmapCacheNode *n = slot->first; n != 0; n = n->next)
+    {
+      if(u128_match(hash, n->hash) && MemoryMatchStruct(&topology, &n->top))
+      {
+        texture = n->texture;
+        found = 1;
+        n->last_touched_frame_idx = rd_state->frame_index;
+        break;
+      }
+    }
+    
+    //- jj: not cached -> one pixel per thread, colored by location
+    if(!found)
+    {
+      U32 *pixels = push_array(scratch.arena, U32, (U64)layout.image_dim.x*(U64)layout.image_dim.y);
+      for EachIndex(block_ordinal, layout.blocks_count)
+      {
+        RD_GpuMapBlock *block = &layout.blocks[block_ordinal];
+        
+        // jj: tile background, for slots of the block which hold no thread right now
+        for EachIndex(thread_linear_idx, layout.threads_per_block)
+        {
+          Vec2S32 texel = rd_gpu_map_texel_from_thread(&layout, block_ordinal, thread_linear_idx);
+          pixels[(U64)texel.y*(U64)layout.image_dim.x + (U64)texel.x] = 0xff303030;
+        }
+        
+        // jj: threads; dimmed if waiting for the rest of their warp, red if they have an exception
+        for EachIndex(warp_idx, block->warp_count)
+        {
+          CUDA_InfoWarp *warp = &warps[block->first_warp_idx + warp_idx];
+          U64 base_linear_idx = cuda_linear_idx_from_dim3(warp->base_thread_idx, block_dim);
+          for EachIndex(ln, CUDA_MAX_LANES_PER_WARP)
+          {
+            if(!(warp->valid_lanes & (1u<<ln)) || base_linear_idx + ln >= layout.threads_per_block) { continue; }
+            U32 lane_bit = (1u<<ln);
+            Vec4F32 color = v4f32(0.5f, 0.5f, 0.5f, 1.f);
+            if(warp->lane_group_idxs[ln] < groups_count)
+            {
+              color = rd_gpu_map_color_from_vaddr(groups[warp->lane_group_idxs[ln]].vaddr);
+            }
+            if(!(warp->active_lanes & lane_bit))
+            {
+              color.x *= 0.45f;
+              color.y *= 0.45f;
+              color.z *= 0.45f;
+            }
+            if(warp->exception_lanes & lane_bit)
+            {
+              color = v4f32(1.f, 0.2f, 0.15f, 1.f);
+            }
+            Vec2S32 texel = rd_gpu_map_texel_from_thread(&layout, block_ordinal, base_linear_idx + ln);
+            U32 r = (U32)(color.x*255.f);
+            U32 g = (U32)(color.y*255.f);
+            U32 b = (U32)(color.z*255.f);
+            pixels[(U64)texel.y*(U64)layout.image_dim.x + (U64)texel.x] = (0xffu << 24) | (b << 16) | (g << 8) | r;
+          }
+        }
+      }
+      RD_BitmapCacheNode *node = rd_state->bitmap_cache_free_node;
+      if(node)
+      {
+        SLLStackPop(rd_state->bitmap_cache_free_node);
+      }
+      else
+      {
+        node = push_array(rd_state->arena, RD_BitmapCacheNode, 1);
+      }
+      DLLPushBack(slot->first, slot->last, node);
+      node->hash = hash;
+      node->top = topology;
+      node->last_touched_frame_idx = rd_state->frame_index;
+      node->texture = r_tex2d_alloc(R_ResourceKind_Static, layout.image_dim, R_Tex2DFormat_RGBA8, pixels);
+      texture = node->texture;
+    }
+  }
+  
+  //////////////////////////////
+  //- jj: map mode: unpack view transform; zoom 0 -> fit to view
+  //
+  F32 zoom = state->zoom;
+  Vec2F32 view_center_pos = state->view_center_pos;
+  if(zoom == 0)
+  {
+    F32 fit = Min(canvas_dim.x/(F32)Max(layout.image_dim.x, 1), canvas_dim.y/(F32)Max(layout.image_dim.y, 1))*0.96f;
+    zoom = (fit >= 1.f) ? floor_f32(fit) : fit;
+    zoom = Clamp(1.f/64.f, zoom, 64.f);
+    view_center_pos = v2f32(0, 0);
+  }
+  
+  //////////////////////////////
+  //- jj: build canvas box
+  //
+  UI_Box *canvas_box = &ui_nil_box;
+  UI_Rect(canvas_rect)
+  {
+    canvas_box = ui_build_box_from_stringf(UI_BoxFlag_Clip|(value_mode ? 0 : UI_BoxFlag_Clickable|UI_BoxFlag_Scroll), "gpu_map_canvas");
+  }
+  UI_Signal canvas_sig = ui_signal_from_box(canvas_box);
+  Rng2F32 img_rect_cvs = r2f32p(-(F32)layout.image_dim.x/2, -(F32)layout.image_dim.y/2, +(F32)layout.image_dim.x/2, +(F32)layout.image_dim.y/2);
+  
+  //////////////////////////////
+  //- jj: map mode: mouse -> hovered texel -> thread
+  //
+  B32 hover_good = 0;
+  CUDA_InfoWarp *hover_warp = 0;
+  U32 hover_ln = 0;
+  Vec2S32 hover_texel = {-1, -1};
+  if(!value_mode && data_is_complete && (ui_hovering(canvas_sig) || ui_dragging(canvas_sig)))
+  {
+    Vec2F32 mouse_scr = sub_2f32(ui_mouse(), rect.p0);
+    Vec2F32 mouse_cvs = rd_bitmap_canvas_from_screen_pos(view_center_pos, zoom, canvas_rect, mouse_scr);
+    if(contains_2f32(canvas_rect, mouse_scr) && contains_2f32(img_rect_cvs, mouse_cvs))
+    {
+      hover_texel = v2s32((S32)(mouse_cvs.x - img_rect_cvs.x0), (S32)(mouse_cvs.y - img_rect_cvs.y0));
+      Vec2S32 tile = v2s32((hover_texel.x - 1)/(layout.tile_dim.x + 1), (hover_texel.y - 1)/(layout.tile_dim.y + 1));
+      Vec2S32 tile_texel = v2s32((hover_texel.x - 1)%(layout.tile_dim.x + 1), (hover_texel.y - 1)%(layout.tile_dim.y + 1));
+      U64 thread_linear_idx = (U64)tile_texel.y*(U64)layout.tile_dim.x + (U64)tile_texel.x;
+      if(0 < hover_texel.x && 0 < hover_texel.y && tile_texel.x < layout.tile_dim.x && tile_texel.y < layout.tile_dim.y && thread_linear_idx < layout.threads_per_block)
+      {
+        // jj: tile -> block
+        U64 block_ordinal = layout.blocks_count;
+        if(layout.is_by_block_idx)
+        {
+          for EachIndex(idx, layout.blocks_count)
+          {
+            Vec2S32 block_tile = rd_gpu_map_tile_from_block(&layout, idx);
+            if(block_tile.x == tile.x && block_tile.y == tile.y)
+            {
+              block_ordinal = idx;
+              break;
+            }
+          }
+        }
+        else
+        {
+          block_ordinal = (U64)tile.y*(U64)layout.tiles_dim.x + (U64)tile.x;
+        }
+        
+        // jj: thread -> the warp & lane which hold it
+        if(block_ordinal < layout.blocks_count)
+        {
+          RD_GpuMapBlock *block = &layout.blocks[block_ordinal];
+          for EachIndex(warp_idx, block->warp_count)
+          {
+            CUDA_InfoWarp *warp = &warps[block->first_warp_idx + warp_idx];
+            U64 base_linear_idx = cuda_linear_idx_from_dim3(warp->base_thread_idx, block_dim);
+            if(base_linear_idx <= thread_linear_idx && thread_linear_idx < base_linear_idx + CUDA_MAX_LANES_PER_WARP &&
+               (warp->valid_lanes & (1u<<(thread_linear_idx - base_linear_idx))))
+            {
+              hover_good = 1;
+              hover_warp = warp;
+              hover_ln = (U32)(thread_linear_idx - base_linear_idx);
+              break;
+            }
+          }
+        }
+      }
+    }
+  }
+  
+  //////////////////////////////
+  //- jj: map mode: drag -> pan; wheel -> zoom; double-click -> focus hovered thread, or re-fit
+  //
+  if(!value_mode)
+  {
+    if(ui_dragging(canvas_sig))
+    {
+      if(ui_pressed(canvas_sig))
+      {
+        rd_cmd(RD_CmdKind_FocusPanel);
+        ui_store_drag_struct(&view_center_pos);
+      }
+      Vec2F32 start_view_center_pos = *ui_get_drag_struct(Vec2F32);
+      Vec2F32 drag_delta_scr = ui_drag_delta();
+      if(drag_delta_scr.x != 0 || drag_delta_scr.y != 0)
+      {
+        view_center_pos = sub_2f32(start_view_center_pos, scale_2f32(drag_delta_scr, 1.f/zoom));
+        state->zoom = zoom;
+        state->view_center_pos = view_center_pos;
+      }
+    }
+    if(canvas_sig.scroll.y != 0)
+    {
+      F32 new_zoom = Clamp(1.f/64.f, zoom - zoom*canvas_sig.scroll.y/6.f, 64.f);
+      Vec2F32 mouse_scr_pre = sub_2f32(ui_mouse(), rect.p0);
+      Vec2F32 mouse_cvs = rd_bitmap_canvas_from_screen_pos(view_center_pos, zoom, canvas_rect, mouse_scr_pre);
+      zoom = new_zoom;
+      Vec2F32 mouse_scr_pst = rd_bitmap_screen_from_canvas_pos(view_center_pos, zoom, canvas_rect, mouse_cvs);
+      Vec2F32 drift_scr = sub_2f32(mouse_scr_pst, mouse_scr_pre);
+      view_center_pos = add_2f32(view_center_pos, scale_2f32(drift_scr, 1.f/new_zoom));
+      state->zoom = zoom;
+      state->view_center_pos = view_center_pos;
+    }
+    if(ui_double_clicked(canvas_sig))
+    {
+      ui_kill_action();
+      if(hover_good)
+      {
+        rd_cmd(RD_CmdKind_FocusGpuThread, .process = process->handle, .vaddr = cuda_regs_vaddr_from_warp_ln(hover_warp->regs_vaddr, hover_ln), .string = str8_zero());
+      }
+      else
+      {
+        state->zoom = 0;
+      }
+    }
+  }
+  Rng2F32 img_rect_scr = rd_bitmap_screen_from_canvas_rect(view_center_pos, zoom, canvas_rect, img_rect_cvs);
+  
+  //////////////////////////////
+  //- jj: map mode: hovered thread tooltip
+  //
+  if(hover_good && !ui_dragging(canvas_sig)) UI_Tooltip RD_Font(RD_FontSlot_Main)
+  {
+    U64 thread_linear_idx = cuda_linear_idx_from_dim3(hover_warp->base_thread_idx, block_dim) + hover_ln;
+    U32 lane_bit = (1u<<hover_ln);
+    U64 vaddr = (hover_warp->lane_group_idxs[hover_ln] < groups_count) ? groups[hover_warp->lane_group_idxs[hover_ln]].vaddr : 0;
+    RD_GpuLocation location = rd_gpu_location_from_process_vaddr(scratch.arena, process, vaddr);
+    ui_labelf("block %S thread %S",
+              rd_string_from_gpu_coords(scratch.arena, hover_warp->block_idx, grid_dim_count),
+              rd_string_from_gpu_coords(scratch.arena, cuda_dim3_from_linear_idx(thread_linear_idx, block_dim), block_dim_count));
+    ui_labelf("%S  %S", location.string, location.procedure_name);
+    if(0){}
+    else if(hover_warp->exception_lanes & lane_bit) { ui_labelf("has an exception"); }
+    else if(!(hover_warp->active_lanes & lane_bit)) { UI_TagF("weak") ui_labelf("waiting for other threads of its warp"); }
+    UI_TagF("weak") ui_label((hover_warp->debugger_thread_lanes & lane_bit) ? str8_lit("listed in Threads") : str8_lit("double-click to switch to this thread"));
+  }
+  
+  //////////////////////////////
+  //- jj: build canvas contents
+  //
+  UI_Parent(canvas_box)
+  {
+    //- jj: nothing to show -> say why
+    if(!data_is_complete || (value_mode && cells == 0))
+    {
+      UI_Rect(canvas_rect) UI_TagF("weak") UI_TextAlignment(UI_TextAlign_Center)
+      {
+        if(0){}
+        else if(process == &d_entity_nil || !header.is_suspended) { ui_label(str8_lit("Shows every thread which is on a GPU, while the process is stopped.")); }
+        else if(header.kernel_count == 0)                         { ui_label(str8_lit("Nothing is running on a GPU right now.")); }
+        else if(!data_is_complete)                                { ui_label(str8_lit("Loading...")); }
+        else if(thread_regs == 0)                                 { ui_label(str8_lit("Select a GPU thread (and its innermost call stack frame) to see this expression in every thread of its block.")); }
+        else                                                      { ui_label(str8_lit("This expression does not evaluate to a number.")); }
+      }
+    }
+    
+    //- jj: value mode: one cell per thread of the block
+    else if(value_mode)
+    {
+      F32 cell_dim = floor_f32(Min(canvas_dim.x/(F32)layout.tile_dim.x, canvas_dim.y/(F32)layout.tile_dim.y)*0.98f);
+      cell_dim = Max(cell_dim, 4.f);
+      Vec2F32 origin = v2f32(floor_f32((canvas_dim.x - cell_dim*layout.tile_dim.x)/2), floor_f32((canvas_dim.y - cell_dim*layout.tile_dim.y)/2));
+      F32 char_advance = ui_top_font_size()*0.62f;
+      RD_Font(RD_FontSlot_Code) UI_TextAlignment(UI_TextAlign_Center) for EachIndex(idx, layout.threads_per_block)
+      {
+        RD_GpuMapCell *cell = &cells[idx];
+        if(cell->warp == 0) { continue; }
+        U32 lane_bit = (1u<<cell->ln);
+        CUDA_Dim3 thread_idx = cuda_dim3_from_linear_idx(idx, block_dim);
+        F32 x = origin.x + (F32)(idx % (U64)layout.tile_dim.x)*cell_dim;
+        F32 y = origin.y + (F32)(idx / (U64)layout.tile_dim.x)*cell_dim;
+        F64 number_range = cell->good ? max_cell->number - min_cell->number : 0;
+        F32 unit_value = (number_range > 0) ? (F32)((cell->number - min_cell->number)/number_range) : 0.5f;
+        Vec4F32 color = cell->good ? rd_gpu_map_color_from_unit_value(unit_value) : v4f32(0.19f, 0.19f, 0.19f, 1.f);
+        Vec4F32 text_color = (color.x*0.30f + color.y*0.59f + color.z*0.11f > 0.5f) ? v4f32(0, 0, 0, 1) : v4f32(1, 1, 1, 1);
+        number_eval.value = cell->value;
+        String8 string = cell->good ? ev_string_from_simple_typed_eval(scratch.arena, &string_params, number_eval) : str8_zero();
+        B32 is_selected = MemoryMatchStruct(&thread_idx, &thread_regs->threadIdx);
+        B32 text_fits = (cell->good && char_advance*(F32)string.size + 4.f <= cell_dim && ui_top_font_size()*1.2f <= cell_dim);
+        UI_Box *cell_box = &ui_nil_box;
+        UI_Rect(r2f32p(x, y, x + cell_dim - 1, y + cell_dim - 1)) UI_BackgroundColor(linear_from_srgba(color)) UI_TextColor(text_color) UI_BorderColor(ui_color_from_name(str8_lit("text")))
+        {
+          cell_box = ui_build_box_from_stringf(UI_BoxFlag_Floating|UI_BoxFlag_Clickable|UI_BoxFlag_DrawBackground|UI_BoxFlag_DrawHotEffects|
+                                               (text_fits ? UI_BoxFlag_DrawText : 0)|(is_selected ? UI_BoxFlag_DrawBorder : 0),
+                                               "%S##gpu_map_cell_%I64u", text_fits ? string : str8_zero(), idx);
+        }
+        UI_Signal cell_sig = ui_signal_from_box(cell_box);
+        if(ui_hovering(cell_sig)) UI_Tooltip RD_Font(RD_FontSlot_Main)
+        {
+          ui_labelf("block %S thread %S", rd_string_from_gpu_coords(scratch.arena, cell->warp->block_idx, grid_dim_count), rd_string_from_gpu_coords(scratch.arena, thread_idx, block_dim_count));
+          if(0){}
+          else if(cell->good)                             { RD_Font(RD_FontSlot_Code) ui_labelf("%S = %S", expr_string, string); }
+          else if(cell->warp->exception_lanes & lane_bit) { ui_labelf("has an exception"); }
+          else                                            { UI_TagF("weak") ui_labelf("is somewhere else, where this expression does not evaluate"); }
+          if(!is_selected) UI_TagF("weak")
+          {
+            ui_labelf("double-click to switch to this thread");
+          }
+        }
+        if(ui_double_clicked(cell_sig))
+        {
+          ui_kill_action();
+          rd_cmd(RD_CmdKind_FocusGpuThread, .process = process->handle, .vaddr = cuda_regs_vaddr_from_warp_ln(cell->warp->regs_vaddr, cell->ln), .string = str8_zero());
+        }
+      }
+    }
+    
+    //- jj: map mode: outlines on debugger threads & hovered thread, over image
+    else
+    {
+      Vec4F32 outline_color = ui_color_from_name(str8_lit("text"));
+      for EachIndex(block_ordinal, layout.blocks_count)
+      {
+        RD_GpuMapBlock *block = &layout.blocks[block_ordinal];
+        for EachIndex(warp_idx, block->warp_count)
+        {
+          CUDA_InfoWarp *warp = &warps[block->first_warp_idx + warp_idx];
+          U64 base_linear_idx = cuda_linear_idx_from_dim3(warp->base_thread_idx, block_dim);
+          for(U32 lanes = warp->debugger_thread_lanes; lanes != 0; lanes &= lanes-1)
+          {
+            Vec2S32 texel = rd_gpu_map_texel_from_thread(&layout, block_ordinal, base_linear_idx + ctz32(lanes));
+            F32 pad = Max(2.f, 4.f - zoom);
+            UI_Rect(r2f32p(img_rect_scr.x0 + texel.x*zoom - pad, img_rect_scr.y0 + texel.y*zoom - pad, img_rect_scr.x0 + (texel.x+1)*zoom + pad, img_rect_scr.y0 + (texel.y+1)*zoom + pad))
+              UI_BorderColor(outline_color)
+            {
+              ui_build_box_from_key(UI_BoxFlag_DrawBorder|UI_BoxFlag_Floating, ui_key_zero());
+            }
+          }
+        }
+      }
+      if(hover_good)
+      {
+        UI_Rect(r2f32p(img_rect_scr.x0 + hover_texel.x*zoom - 1, img_rect_scr.y0 + hover_texel.y*zoom - 1, img_rect_scr.x0 + (hover_texel.x+1)*zoom + 1, img_rect_scr.y0 + (hover_texel.y+1)*zoom + 1))
+        {
+          ui_build_box_from_key(UI_BoxFlag_DrawBorder|UI_BoxFlag_Floating, ui_key_zero());
+        }
+      }
+      UI_Rect(img_rect_scr) UI_Flags(UI_BoxFlag_Floating)
+      {
+        ui_image(texture, R_Tex2DSampleKind_Nearest, r2f32p(0, 0, (F32)layout.image_dim.x, (F32)layout.image_dim.y), v4f32(1, 1, 1, 1), 0, str8_lit("gpu_map_image"));
+      }
+    }
+  }
+  
+  //////////////////////////////
+  //- jj: build legend
+  //
+  UI_Box *legend_box = &ui_nil_box;
+  UI_Rect(legend_rect) UI_ChildLayoutAxis(Axis2_Y)
+  {
+    legend_box = ui_build_box_from_stringf(UI_BoxFlag_Clip|UI_BoxFlag_DrawBorder, "gpu_map_legend");
+  }
+  UI_Parent(legend_box) UI_PrefWidth(ui_pct(1, 0)) UI_PrefHeight(ui_em(2.25f, 1.f)) RD_Font(RD_FontSlot_Main)
+  {
+    //- jj: kernels; clicking one shows it
+    for EachIndex(legend_kernel_idx, kernels_count)
+    {
+      CUDA_InfoKernel *legend_kernel = &kernels[legend_kernel_idx];
+      RD_GpuLocation entry = rd_gpu_location_from_process_vaddr(scratch.arena, process, legend_kernel->entry_vaddr);
+      UI_Row UI_PrefWidth(ui_text_dim(10, 1))
+      {
+        ui_spacer(ui_em(0.5f, 1.f));
+        if(legend_kernel_idx == kernel_idx)
+        {
+          RD_Font(RD_FontSlot_Code) ui_label(entry.procedure_name);
+        }
+        else if(ui_clicked(ui_buttonf("%S##gpu_map_kernel_%I64u", entry.procedure_name, legend_kernel_idx)))
+        {
+          state->kernel_idx = legend_kernel_idx;
+          state->zoom = 0;
+        }
+        UI_TagF("weak") ui_labelf("%S thread%s in %S block%s", str8_from_u64(scratch.arena, legend_kernel->thread_count, 10, 0, ','), legend_kernel->thread_count == 1 ? "" : "s", str8_from_u64(scratch.arena, legend_kernel->block_count, 10, 0, ','), legend_kernel->block_count == 1 ? "" : "s");
+      }
+    }
+    ui_spacer(ui_em(0.5f, 1.f));
+    
+    //- jj: value mode: expression, block, range of values
+    if(value_mode && cells != 0)
+    {
+      UI_Row UI_PrefWidth(ui_text_dim(10, 1))
+      {
+        ui_spacer(ui_em(0.5f, 1.f));
+        RD_Font(RD_FontSlot_Code) ui_label(expr_string);
+        UI_TagF("weak") ui_labelf("in %I64u thread%s of block %S", cells_good_count, cells_good_count == 1 ? "" : "s", rd_string_from_gpu_coords(scratch.arena, thread_regs->blockIdx, grid_dim_count));
+      }
+      if(cells_elsewhere_count != 0) UI_Row UI_PrefWidth(ui_text_dim(10, 1))
+      {
+        ui_spacer(ui_em(0.5f, 1.f));
+        UI_TagF("weak") ui_labelf("%I64u more thread%s in other code", cells_elsewhere_count, cells_elsewhere_count == 1 ? " is" : "s are");
+      }
+      if(min_cell != 0)
+      {
+        string_params.min_digits = 0;
+        number_eval.value = min_cell->value;
+        String8 min_string = ev_string_from_simple_typed_eval(scratch.arena, &string_params, number_eval);
+        number_eval.value = max_cell->value;
+        String8 max_string = ev_string_from_simple_typed_eval(scratch.arena, &string_params, number_eval);
+        UI_Row UI_PrefHeight(ui_em(1.f, 1.f))
+        {
+          ui_spacer(ui_em(0.5f, 1.f));
+          for(U64 idx = 0, count = 48; idx < count; idx += 1) UI_BackgroundColor(linear_from_srgba(rd_gpu_map_color_from_unit_value(min_cell->number < max_cell->number ? (F32)idx/(F32)(count-1) : 0.5f)))
+          {
+            ui_build_box_from_key(UI_BoxFlag_DrawBackground, ui_key_zero());
+          }
+          ui_spacer(ui_em(0.5f, 1.f));
+        }
+        UI_Row RD_Font(RD_FontSlot_Code)
+        {
+          ui_spacer(ui_em(0.5f, 1.f));
+          UI_PrefWidth(ui_text_dim(10, 1)) ui_label(min_string);
+          ui_spacer(ui_pct(1, 0));
+          if(min_cell->number < max_cell->number) UI_PrefWidth(ui_text_dim(10, 1)) ui_label(max_string);
+          ui_spacer(ui_em(0.5f, 1.f));
+        }
+      }
+    }
+    
+    //- jj: map mode: locations of the kernel's threads; clicking one goes to its code
+    else if(!value_mode && data_is_complete)
+    {
+      U64 legend_groups_limit = 64;
+      Rng1U64 group_idx_range = intersect_1u64(r1u64(0, groups_count), r1u64(kernel.first_group_idx, kernel.first_group_idx + Min(kernel.group_count, legend_groups_limit)));
+      for(U64 group_idx = group_idx_range.min; group_idx < group_idx_range.max; group_idx += 1)
+      {
+        CUDA_InfoGroup *group = &groups[group_idx];
+        RD_GpuLocation location = rd_gpu_location_from_process_vaddr(scratch.arena, process, group->vaddr);
+        UI_Row
+        {
+          ui_spacer(ui_em(0.5f, 1.f));
+          UI_PrefWidth(ui_em(1.25f, 1.f)) UI_BackgroundColor(linear_from_srgba(rd_gpu_map_color_from_vaddr(group->vaddr))) UI_CornerRadius(2.f)
+            ui_build_box_from_stringf(UI_BoxFlag_DrawBackground|UI_BoxFlag_DrawBorder, "##gpu_map_swatch_%I64x", group->vaddr);
+          ui_spacer(ui_em(0.5f, 1.f));
+          UI_PrefWidth(ui_text_dim(10, 1))
+          {
+            if(ui_clicked(ui_buttonf("%S##gpu_map_loc_%I64x", location.string, group->vaddr)))
+            {
+              rd_cmd(RD_CmdKind_FindCodeLocation, .process = process->handle, .vaddr = group->vaddr);
+            }
+            UI_TagF("weak") ui_labelf("%S thread%s%s", str8_from_u64(scratch.arena, group->thread_count, 10, 0, ','), group->thread_count == 1 ? "" : "s",
+                                      (group->flags & CUDA_InfoThreadFlag_HasException) ? ", exception" : (group->flags & CUDA_InfoThreadFlag_AtBreakpoint) ? ", at breakpoint" : "");
+          }
+        }
+      }
+      if(kernel.group_count > legend_groups_limit) UI_Row UI_PrefWidth(ui_text_dim(10, 1))
+      {
+        ui_spacer(ui_em(0.5f, 1.f));
+        UI_TagF("weak") ui_labelf("...and %I64u more locations", kernel.group_count - legend_groups_limit);
+      }
+    }
+  }
+  
   scratch_end(scratch);
 }
 

@@ -5,3 +5,6 @@
 #if defined(X64_H)
 # include "x64/disasm/x64_disasm.c"
 #endif
+#if defined(CUDA_H)
+# include "cuda/disasm/cuda_disasm.c"
+#endif

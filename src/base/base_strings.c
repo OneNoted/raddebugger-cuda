@@ -2338,6 +2338,7 @@ string_from_arch(Arch arch)
     case Arch_x86:   {result = str8_lit("x86");}break;
     case Arch_arm64: {result = str8_lit("arm64");}break;
     case Arch_arm32: {result = str8_lit("arm32");}break;
+    case Arch_cuda:  {result = str8_lit("cuda");}break;
     case Arch_COUNT:
     {result = str8_lit("Invalid");}break;
   }

@@ -743,6 +743,126 @@ rd_title_fstrs_from_file_path(Arena *arena, String8 file_path, B32 include_folde
   return fstrs;
 }
 
+internal DR_FStrList
+rd_title_fstrs_from_gpu_row(Arena *arena, D_Entity *process, U64 record_vaddr)
+{
+  DR_FStrList result = {0};
+  Temp scratch = scratch_begin(&arena, 1);
+  
+  //- jj: set up drawing params
+  DR_FStrParams params = {rd_font_from_slot(RD_FontSlot_Main), rd_raster_flags_from_slot(RD_FontSlot_Main), ui_color_from_name(str8_lit("text")), ui_top_font_size()};
+  DR_FStrParams code_params = {rd_font_from_slot(RD_FontSlot_Code), rd_raster_flags_from_slot(RD_FontSlot_Code), ui_color_from_name(str8_lit("text")), ui_top_font_size()};
+  Vec4F32 secondary_color = {0};
+  UI_TagF("weak")
+  {
+    secondary_color = ui_color_from_name(str8_lit("text"));
+  }
+  Vec4F32 bad_color = {0};
+  UI_TagF(".") UI_TagF("bad")
+  {
+    bad_color = ui_color_from_name(str8_lit("text"));
+  }
+  Vec4F32 symbol_color = ui_color_from_name(str8_lit("code_symbol"));
+  
+  //- jj: unpack row
+  CUDA_SegAddr seg_addr = {0};
+  cuda_seg_addr_unpack(record_vaddr, &seg_addr);
+  switch(seg_addr.slot)
+  {
+    default:{}break;
+    
+    //- jj: kernel -> icon, name, dimensions, thread & block counts
+    case CUDA_InfoTable_Kernels:
+    {
+      CUDA_InfoKernel kernel = {0};
+      rd_gpu_info_read_struct(process, record_vaddr, &kernel);
+      RD_GpuLocation entry = rd_gpu_location_from_process_vaddr(arena, process, kernel.entry_vaddr);
+      String8 name = (entry.procedure_name.size != 0) ? entry.procedure_name : (kernel.name[0] != 0) ? str8_copy(arena, str8_cstring((char *)kernel.name)) : str8f(arena, "kernel 0x%I64x", kernel.entry_vaddr);
+      U64 grid_dim_count = rd_gpu_dim_count_from_extent(kernel.grid_dim);
+      U64 block_dim_count = rd_gpu_dim_count_from_extent(kernel.block_dim);
+      String8 grid_dim_string = rd_string_from_gpu_coords(scratch.arena, kernel.grid_dim, grid_dim_count);
+      String8 block_dim_string = rd_string_from_gpu_coords(scratch.arena, kernel.block_dim, block_dim_count);
+      String8 thread_count_string = str8_from_u64(scratch.arena, kernel.thread_count, 10, 0, ',');
+      String8 block_count_string = str8_from_u64(scratch.arena, kernel.block_count, 10, 0, ',');
+      dr_fstrs_push_new(arena, &result, &params, rd_icon_kind_text_table[RD_IconKind_Module], .font = rd_font_from_slot(RD_FontSlot_Icons), .raster_flags = rd_raster_flags_from_slot(RD_FontSlot_Icons), .color = secondary_color);
+      dr_fstrs_push_new(arena, &result, &params, str8_lit("  "));
+      dr_fstrs_push_new(arena, &result, &code_params, name, .color = symbol_color);
+      dr_fstrs_push_new(arena, &result, &params, str8_lit("   "));
+      dr_fstrs_push_new(arena, &result, &params, str8f(arena, "grid %S, block %S", grid_dim_string, block_dim_string), .color = secondary_color);
+      dr_fstrs_push_new(arena, &result, &params, str8_lit("   "));
+      dr_fstrs_push_new(arena, &result, &params, str8f(arena, "%S thread%s in %S block%s on GPU %u", thread_count_string, kernel.thread_count == 1 ? "" : "s", block_count_string, kernel.block_count == 1 ? "" : "s", kernel.dev));
+      if(kernel.flags & CUDA_InfoKernelFlag_HasException)
+      {
+        dr_fstrs_push_new(arena, &result, &params, str8_lit("   "));
+        dr_fstrs_push_new(arena, &result, &params, str8_lit("exception"), .color = bad_color);
+      }
+    }break;
+    
+    //- jj: location -> source line, procedure, thread & block counts
+    case CUDA_InfoTable_Groups:
+    {
+      CUDA_InfoGroup group = {0};
+      rd_gpu_info_read_struct(process, record_vaddr, &group);
+      RD_GpuLocation location = rd_gpu_location_from_process_vaddr(arena, process, group.vaddr);
+      String8 thread_count_string = str8_from_u64(scratch.arena, group.thread_count, 10, 0, ',');
+      String8 block_count_string = str8_from_u64(scratch.arena, group.block_count, 10, 0, ',');
+      dr_fstrs_push_new(arena, &result, location.has_line ? &params : &code_params, location.string);
+      if(location.procedure_name.size != 0)
+      {
+        dr_fstrs_push_new(arena, &result, &params, str8_lit("   "));
+        dr_fstrs_push_new(arena, &result, &code_params, location.procedure_name, .color = symbol_color);
+        dr_fstrs_push_new(arena, &result, &code_params, str8f(arena, "+0x%I64x", location.procedure_off), .color = secondary_color);
+      }
+      dr_fstrs_push_new(arena, &result, &params, str8_lit("   "));
+      dr_fstrs_push_new(arena, &result, &params, str8f(arena, "%S thread%s in %S block%s", thread_count_string, group.thread_count == 1 ? "" : "s", block_count_string, group.block_count == 1 ? "" : "s"));
+      if(group.flags & CUDA_InfoThreadFlag_AtBreakpoint)
+      {
+        dr_fstrs_push_new(arena, &result, &params, str8_lit("   "));
+        dr_fstrs_push_new(arena, &result, &params, str8_lit("at breakpoint"), .color = secondary_color);
+      }
+      if(group.flags & CUDA_InfoThreadFlag_HasException)
+      {
+        dr_fstrs_push_new(arena, &result, &params, str8_lit("   "));
+        dr_fstrs_push_new(arena, &result, &params, str8_lit("exception"), .color = bad_color);
+      }
+    }break;
+    
+    //- jj: thread -> icon, coordinates, state
+    case CUDA_InfoTable_Threads:
+    {
+      CUDA_InfoThread thread = {0};
+      CUDA_InfoKernel kernel = {0};
+      rd_gpu_info_read_struct(process, record_vaddr, &thread);
+      rd_gpu_info_read_struct(process, cuda_info_addr_make(CUDA_InfoTable_Kernels, thread.kernel_idx*sizeof(CUDA_InfoKernel)), &kernel);
+      B32 is_debugger_thread = !!(thread.flags & CUDA_InfoThreadFlag_DebuggerThread);
+      U64 grid_dim_count = rd_gpu_dim_count_from_extent(kernel.grid_dim);
+      U64 block_dim_count = rd_gpu_dim_count_from_extent(kernel.block_dim);
+      String8 block_idx_string = rd_string_from_gpu_coords(scratch.arena, thread.block_idx, grid_dim_count);
+      String8 thread_idx_string = rd_string_from_gpu_coords(scratch.arena, thread.thread_idx, block_dim_count);
+      dr_fstrs_push_new(arena, &result, &params, rd_icon_kind_text_table[RD_IconKind_Thread], .font = rd_font_from_slot(RD_FontSlot_Icons), .raster_flags = rd_raster_flags_from_slot(RD_FontSlot_Icons), .color = is_debugger_thread ? params.color : secondary_color);
+      dr_fstrs_push_new(arena, &result, &params, str8_lit("  "));
+      dr_fstrs_push_new(arena, &result, &params, str8f(arena, "block %S thread %S", block_idx_string, thread_idx_string));
+      if(is_debugger_thread)
+      {
+        dr_fstrs_push_new(arena, &result, &params, str8_lit("   "));
+        dr_fstrs_push_new(arena, &result, &params, str8_lit("listed in Threads"), .color = secondary_color);
+      }
+      if(!(thread.flags & CUDA_InfoThreadFlag_Active))
+      {
+        dr_fstrs_push_new(arena, &result, &params, str8_lit("   "));
+        dr_fstrs_push_new(arena, &result, &params, str8_lit("waiting for other threads of its warp"), .color = secondary_color);
+      }
+      if(thread.flags & CUDA_InfoThreadFlag_HasException)
+      {
+        dr_fstrs_push_new(arena, &result, &params, str8_lit("   "));
+        dr_fstrs_push_new(arena, &result, &params, rd_string_from_exception_code(CUDA_EXCEPTION_CODE_BASE|thread.exception), .color = bad_color);
+      }
+    }break;
+  }
+  scratch_end(scratch);
+  return result;
+}
+
 ////////////////////////////////
 //~ rjf: UI Widgets: Loading Overlay
 

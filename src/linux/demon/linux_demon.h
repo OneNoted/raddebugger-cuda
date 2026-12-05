@@ -26,6 +26,11 @@
 #include "generated/linux_demon.meta.h"
 
 ////////////////////////////////
+//~ jj: CUDA Device Debugging Extension
+
+#include "linux/demon/linux_demon_cuda.h"
+
+////////////////////////////////
 //~ rjf: Register Layouts
 //
 // These are defined in <sys/user.h>, but only for one architecture at a time
@@ -161,6 +166,8 @@ typedef enum LNX_DMN_EntityKind
   LNX_DMN_EntityKind_ProcessCtx,
   LNX_DMN_EntityKind_Thread,
   LNX_DMN_EntityKind_Module,
+  LNX_DMN_EntityKind_CudaThread,
+  LNX_DMN_EntityKind_CudaModule,
 }
 LNX_DMN_EntityKind;
 
@@ -236,6 +243,7 @@ typedef enum LNX_DMN_ProcessState
   LNX_DMN_ProcessState_WaitForExec,
   LNX_DMN_ProcessState_ExecFailedDoExit,
   LNX_DMN_ProcessState_Normal,
+  LNX_DMN_ProcessState_Detached,
 }
 LNX_DMN_ProcessState;
 
@@ -334,6 +342,8 @@ struct LNX_DMN_Entity
     LNX_DMN_ProcessCtx process_ctx;
     LNX_DMN_Thread thread;
     LNX_DMN_Module module;
+    LNX_DMN_CudaThread cuda_thread;
+    LNX_DMN_CudaModule cuda_module;
     LNX_DMN_Entity *next;
   };
   U32 gen;

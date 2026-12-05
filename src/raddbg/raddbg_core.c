@@ -714,7 +714,9 @@ rd_ctrl_entity_from_eval_space(E_Space space)
   if(space.kind == D_EvalSpaceKind_Entity ||
      space.kind == RD_EvalSpaceKind_MetaCtrlEntity ||
      space.kind == RD_EvalSpaceKind_MetaCallStack ||
-     space.kind == RD_EvalSpaceKind_MetaUnattachedProcess)
+     space.kind == RD_EvalSpaceKind_MetaUnattachedProcess ||
+     space.kind == RD_EvalSpaceKind_MetaGpuThreads ||
+     space.kind == RD_EvalSpaceKind_GpuThreadRegs)
   {
     D_Handle handle;
     handle.server_id      = (U32)((space.u64s[0] & 0xffffffff00000000ull) >> 32);
@@ -1037,6 +1039,18 @@ rd_eval_space_read(E_Space space, void *out, E_SpaceRangeInfo *out_range_info, R
         MemoryCopy(out, read_data.str + read_range.min, dim_1u64(read_range));
       }
     }break;
+    
+    //- jj: gpu thread register reads
+    case RD_EvalSpaceKind_GpuThreadRegs:
+    {
+      D_Entity *process = rd_ctrl_entity_from_eval_space(space);
+      D_ProcessMemorySlice slice = d_process_memory_slice_from_vaddr_range(scratch.arena, process->handle, shift_1u64(range, space.u64s[2]), 0, rd_state->frame_eval_memread_endt_us);
+      if(slice.data.size == dim_1u64(range) && !slice.stale && !slice.any_byte_bad)
+      {
+        result = 1;
+        MemoryCopy(out, slice.data.str, slice.data.size);
+      }
+    }break;
   }
   scratch_end(scratch);
   return result;
@@ -1055,6 +1069,17 @@ rd_eval_space_write(E_Space space, void *in, Rng1U64 range)
     case D_EvalSpaceKind_Entity:
     {
       D_Entity *entity = rd_ctrl_entity_from_eval_space(space);
+      
+      // jj: registers of a gpu thread's caller frame are recovered values; the thread's own are another frame's -> no write
+      switch(entity->arch)
+      {
+        default:{}break;
+        case Arch_cuda:
+        if(entity->kind == D_EntityKind_Thread && e_interpret_ctx->reg_unwind_count != 0)
+        {
+          entity = &d_entity_nil;
+        }break;
+      }
       switch(entity->kind)
       {
         default:{}break;
@@ -1270,6 +1295,96 @@ rd_whole_range_from_eval_space(E_Space space)
         result = r1u64(0, 0x7FFFFFFFFFFFull);
       }
     }break;
+  }
+  return result;
+}
+
+////////////////////////////////
+//~ jj: GPU Thread Info Extraction
+
+//- jj: device state table reads
+
+internal B32
+rd_gpu_info_read(D_Entity *process, U64 vaddr, void *out, U64 size)
+{
+  E_Space space = rd_eval_space_from_ctrl_entity(process, D_EvalSpaceKind_Entity);
+  B32 result = e_space_read(space, out, 0, r1u64(vaddr, vaddr + size));
+  return result;
+}
+
+internal CUDA_InfoHeader
+rd_gpu_info_header_from_process(D_Entity *process)
+{
+  CUDA_InfoHeader result = {0};
+  rd_gpu_info_read_struct(process, cuda_info_addr_make(CUDA_InfoTable_Header, 0), &result);
+  if(result.magic != CUDA_INFO_MAGIC || result.version != CUDA_INFO_VERSION)
+  {
+    MemoryZeroStruct(&result);
+  }
+  return result;
+}
+
+//- jj: code address -> location
+
+internal RD_GpuLocation
+rd_gpu_location_from_process_vaddr(Arena *arena, D_Entity *process, U64 vaddr)
+{
+  RD_GpuLocation result = {0};
+  Temp scratch = scratch_begin(&arena, 1);
+  Access *access = access_open();
+  
+  //- jj: vaddr -> module, voff, debug info
+  D_Entity *module = d_module_from_process_vaddr(process, vaddr);
+  D_Entity *dbg_path = d_entity_child_from_kind(module, D_EntityKind_DebugInfoPath);
+  DI_Key dbgi_key = d_dbgi_key_from_module(module);
+  U64 voff = d_voff_from_vaddr(module, vaddr);
+  
+  //- jj: voff -> line
+  D_LineList lines = d_lines_from_dbgi_key_path_voff(scratch.arena, dbgi_key, dbg_path->string, voff);
+  if(lines.first != 0)
+  {
+    result.has_line = 1;
+    result.string = str8f(arena, "%S:%I64d", str8_skip_last_slash(lines.first->v.file_path), lines.first->v.pt.line);
+  }
+  else
+  {
+    result.string = str8f(arena, "0x%I64x", vaddr);
+  }
+  
+  //- jj: voff -> procedure
+  RDI_Parsed *rdi = di_rdi_from_key(access, dbgi_key, 0, 0);
+  if(rdi != &rdi_parsed_nil)
+  {
+    RDI_Symbol *procedure = rdi_procedure_from_voff(rdi, voff);
+    String8 name = {0};
+    name.str = rdi_string_from_idx(rdi, procedure->name_string_idx, &name.size);
+    result.procedure_name = str8_copy(arena, name);
+    result.procedure_off = voff - rdi_first_voff_from_procedure(rdi, procedure);
+  }
+  
+  access_close(access);
+  scratch_end(scratch);
+  return result;
+}
+
+//- jj: coordinates -> string
+
+internal U64
+rd_gpu_dim_count_from_extent(CUDA_Dim3 extent)
+{
+  U64 result = (extent.z > 1) ? 3 : (extent.y > 1) ? 2 : 1;
+  return result;
+}
+
+internal String8
+rd_string_from_gpu_coords(Arena *arena, CUDA_Dim3 coords, U64 dim_count)
+{
+  String8 result = {0};
+  switch(dim_count)
+  {
+    default:{result = str8f(arena, "(%u)", coords.x);}break;
+    case 2: {result = str8f(arena, "(%u,%u)", coords.x, coords.y);}break;
+    case 3: {result = str8f(arena, "(%u,%u,%u)", coords.x, coords.y, coords.z);}break;
   }
   return result;
 }
@@ -5045,6 +5160,35 @@ rd_view_ui(Rng2F32 rect)
                           else if(cell_info.file_path.size != 0)
                           {
                             rd_cmd(RD_CmdKind_FindCodeLocation, .cfg = 0, .file_path = cell_info.file_path, .line_num = 0, .column_num = 0);
+                          }
+                          
+                          // jj: gpu thread row -> focus thread; gpu location row -> find code location
+                          else if(cell->eval.space.kind == RD_EvalSpaceKind_MetaGpuThreads)
+                          {
+                            D_Entity *process = rd_ctrl_entity_from_eval_space(cell->eval.space);
+                            U64 record_vaddr = cell->eval.value.u128.u64[0];
+                            CUDA_SegAddr seg_addr = {0};
+                            cuda_seg_addr_unpack(record_vaddr, &seg_addr);
+                            switch(seg_addr.slot)
+                            {
+                              default:{}break;
+                              case CUDA_InfoTable_Threads:
+                              {
+                                CUDA_InfoThread gpu_thread = {0};
+                                if(rd_gpu_info_read_struct(process, record_vaddr, &gpu_thread))
+                                {
+                                  rd_cmd(RD_CmdKind_FocusGpuThread, .process = process->handle, .vaddr = gpu_thread.regs_vaddr, .string = str8_zero());
+                                }
+                              }break;
+                              case CUDA_InfoTable_Groups:
+                              {
+                                CUDA_InfoGroup gpu_group = {0};
+                                if(rd_gpu_info_read_struct(process, record_vaddr, &gpu_group))
+                                {
+                                  rd_cmd(RD_CmdKind_FindCodeLocation, .process = process->handle, .vaddr = gpu_group.vaddr);
+                                }
+                              }break;
+                            }
                           }
                         }
                         
@@ -10642,6 +10786,12 @@ rd_string_from_exception_code(U32 code)
       break;
     }
   }
+  
+  //- jj: not a host exception -> gpu exception
+  if(string.size == 0)
+  {
+    string = cuda_display_string_from_exception_code(rd_frame_arena(), code);
+  }
   return string;
 }
 
@@ -10794,6 +10944,13 @@ rd_stop_explanation_fstrs_from_ctrl_event(Arena *arena, D_Event *event)
     {
       dr_fstrs_push_new(arena, &fstrs, &params, rd_icon_kind_text_table[RD_IconKind_Pause], .font = rd_font_from_slot(RD_FontSlot_Icons), .raster_flags = rd_raster_flags_from_slot(RD_FontSlot_Icons));
       dr_fstrs_push_new(arena, &fstrs, &params, str8_lit("  Halted"));
+    }break;
+    
+    //- jj: focused gpu thread
+    case D_EventCause_FocusedThread:
+    {
+      dr_fstrs_concat_in_place(&fstrs, &thread_fstrs);
+      dr_fstrs_push_new(arena, &fstrs, &params, str8_lit(" selected"));
     }break;
   }
   return fstrs;
@@ -11023,6 +11180,7 @@ rd_gather_auto_exprs(Arena *arena)
           
           // rjf: disassemble next instruction
           DASM_Inst inst = dasm_inst_from_code(scratch.arena, thread->arch, vaddr_range.min + off, str8_skip(slice.data, off), DASM_Syntax_Intel);
+          if(inst.size == 0) { break; }
           next_off = off + inst.size;
           
           // rjf: gather locations from instruction
@@ -13097,6 +13255,25 @@ rd_frame(void)
         e_string2typekey_map_insert(rd_frame_arena(), rd_state->meta_name2type_map, collection_name, collection_type_key);
       }
       
+      //- jj: add macro / lookup rules for gpu threads
+      {
+        String8 collection_name = str8_lit("gpu_threads");
+        E_TypeKey collection_type_key = e_type_key_cons(.kind = E_TypeKind_Set,
+                                                        .name = collection_name,
+                                                        .flags = E_TypeFlag_StubSingleLineExpansion,
+                                                        .access = E_TYPE_ACCESS_FUNCTION_NAME(gpu_threads),
+                                                        .expand =
+                                                        {
+                                                          .info   = E_TYPE_EXPAND_INFO_FUNCTION_NAME(gpu_threads),
+                                                          .range  = E_TYPE_EXPAND_RANGE_FUNCTION_NAME(gpu_threads)
+                                                        });
+        E_Expr *expr = e_push_expr(scratch.arena, E_ExprKind_LeafOffset, r1u64(0, 0));
+        expr->type_key = collection_type_key;
+        expr->space = e_space_make(RD_EvalSpaceKind_MetaQuery);
+        e_string2expr_map_insert(scratch.arena, macro_map, collection_name, expr);
+        e_string2typekey_map_insert(rd_frame_arena(), rd_state->meta_name2type_map, collection_name, collection_type_key);
+      }
+      
       //- rjf: add macro for 'call_stack' -> 'query:current_thread.callstack'
       {
         E_Expr *expr = e_parse_from_string(str8_lit("query:current_thread.call_stack")).expr;
@@ -13349,8 +13526,10 @@ rd_frame(void)
         {str8_lit("list"),        0, 0, 1,        E_TYPE_IREXT_FUNCTION_NAME(list), E_TYPE_ACCESS_FUNCTION_NAME(list), {E_TYPE_EXPAND_INFO_FUNCTION_NAME(list), E_TYPE_EXPAND_RANGE_FUNCTION_NAME(list)}},
         {str8_lit("text"),        0, 0, 0,        0, 0, {0}, RD_VIEW_UI_FUNCTION_NAME(text),              EV_EXPAND_RULE_INFO_FUNCTION_NAME(text)},
         {str8_lit("disasm"),      0, 0, 0,        0, 0, {0}, RD_VIEW_UI_FUNCTION_NAME(disasm),            EV_EXPAND_RULE_INFO_FUNCTION_NAME(disasm)},
+        {str8_lit("ptx"),         0, 0, 0,        0, 0, {0}, RD_VIEW_UI_FUNCTION_NAME(ptx),               EV_EXPAND_RULE_INFO_FUNCTION_NAME(text)},
         {str8_lit("memory"),      0, 0, 0,        0, 0, {0}, RD_VIEW_UI_FUNCTION_NAME(memory),            EV_EXPAND_RULE_INFO_FUNCTION_NAME(memory)},
         {str8_lit("bitmap"),      0, 0, 0,        0, 0, {0}, RD_VIEW_UI_FUNCTION_NAME(bitmap),            EV_EXPAND_RULE_INFO_FUNCTION_NAME(bitmap)},
+        {str8_lit("gpu_map"),     0, 0, 0,        0, 0, {0}, RD_VIEW_UI_FUNCTION_NAME(gpu_map),           EV_EXPAND_RULE_INFO_FUNCTION_NAME(gpu_map)},
         {str8_lit("color"),       0, 0, 0,        0, 0, {0}, RD_VIEW_UI_FUNCTION_NAME(color),             EV_EXPAND_RULE_INFO_FUNCTION_NAME(color)},
         {str8_lit("geo3d"),       0, 0, 0,        0, 0, {0}, RD_VIEW_UI_FUNCTION_NAME(geo3d),             EV_EXPAND_RULE_INFO_FUNCTION_NAME(geo3d)},
       };
@@ -18497,6 +18676,12 @@ rd_frame(void)
             D_EntityArray threads = d_entity_array_from_kind(D_EntityKind_Thread);
             D_Entity *first_available_thread = d_entity_array_first(&threads);
             rd_cmd(RD_CmdKind_SelectThread, .thread = first_available_thread->handle, .auto_unwind = auto_unwind);
+          }
+          
+          // jj: halt which is reported on a thread (the gpu thread last looked at, while threads are on a gpu) -> select that
+          if(need_refocus && evt->cause == D_EventCause_InterruptedByHalt && thread->kind == D_EntityKind_Thread)
+          {
+            rd_cmd(RD_CmdKind_SelectThread, .thread = thread->handle, .auto_unwind = auto_unwind);
           }
           
           // rjf: increment breakpoint hit counts

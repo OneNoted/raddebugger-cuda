@@ -70,6 +70,71 @@ d2r_unique_tag_node_is_less_than(D2R_UniqueTagNode **l, D2R_UniqueTagNode **r)
   return is_less_than;
 }
 
+//- jj: form value helpers
+
+internal String8
+d2r_expr_from_form_val(DW_Raw *raw, DW2_FormVal *form_val)
+{
+  String8 result = {0};
+  U64 header_size = 0;
+  switch(form_val->kind)
+  {
+    default:{}break;
+    
+    //- jj: exprloc -> parsed as {offset, size}
+    case DW_FormKind_ExprLoc:
+    {
+      result = str8_substr(raw->sec[DW_SectionKind_Info].data, r1u64(form_val->u128.u64[0], form_val->u128.u64[0] + form_val->u128.u64[1]));
+    }break;
+    
+    //- jj: pre-dwarf4 block -> parsed as {size, offset of the size}
+    case DW_FormKind_Block1: header_size = 1; goto block;
+    case DW_FormKind_Block2: header_size = 2; goto block;
+    case DW_FormKind_Block4: header_size = 4; goto block;
+    block:;
+    {
+      U64 off = form_val->u128.u64[1] + header_size;
+      result = str8_substr(raw->sec[DW_SectionKind_Info].data, r1u64(off, off + form_val->u128.u64[0]));
+    }break;
+  }
+  return result;
+}
+
+////////////////////////////////
+//~ jj: CUDA Device Location Helpers
+
+#if defined(CUDA_H)
+
+internal void
+d2r_cuda_bytecode_push_reg_read(Arena *arena, RDIM_EvalBytecode *bytecode, U32 regno, U32 byte_size)
+{
+  // NOTE(jj): RDI register reads take 8-bit byte offsets, so the general purpose
+  // registers are exposed as 4 aggregate registers of 64 each
+  rdim_bytecode_push_op(arena, bytecode, RDI_EvalOp_RegRead, RDI_EncodeRegReadParam(RDI_RegCodeCUDA_rblk0 + regno/64, byte_size, (regno%64)*4));
+}
+
+internal RDIM_Location
+d2r_cuda_location_from_segment_offset(Arena *arena, RDI_RegCode base_reg_code, U64 off)
+{
+  RDIM_Location result = {0};
+  if(off <= max_S16) // NOTE(jj): register-relative locations hold a signed 16-bit offset
+  {
+    result.kind     = RDI_LocationKind_AddrRegPlusOff;
+    result.reg_code = base_reg_code;
+    result.offset   = off;
+  }
+  else
+  {
+    result.kind = RDI_LocationKind_AddrBytecodeStream;
+    rdim_bytecode_push_op(arena, &result.bytecode, RDI_EvalOp_RegRead, RDI_EncodeRegReadParam(base_reg_code, 8, 0));
+    rdim_bytecode_push_uconst(arena, &result.bytecode, off);
+    rdim_bytecode_push_op(arena, &result.bytecode, RDI_EvalOp_Add, RDI_EvalTypeGroup_U);
+  }
+  return result;
+}
+
+#endif
+
 internal void
 d2r_collect_tag_attributes(Arena *arena,
                            D2R_CommonAttribs *attribs,
@@ -404,6 +469,55 @@ d2r_convert(Arena *arena, D2R_ConvertParams *params)
   }
   
   ////////////////////////////
+  //- jj: image has line programs which no unit refers to -> append a unit for each program
+  // NOTE(jj): PTX line programs name their text section in the file table or select the unsuffixed text at file zero.
+  typedef struct PTXFile PTXFile;
+  struct PTXFile {PTXFile *next; String8 name; String8 path;};
+  PTXFile **ptx_files = 0;
+  U64 ptx_line_base = raw->sec[DW_SectionKind_Line].data.size;
+  B32 has_unitless_lines = (raw->sec[DW_SectionKind_Info].data.size == 0 && raw->sec[DW_SectionKind_Line].data.size != 0);
+  if(lane_idx() == 0) for EachNode(n, RDIM_BinarySectionNode, binary_sections.first)
+  {
+    if(cuda_section_name_is_ptx(n->v.name))
+    {
+      if(ptx_files == 0) { ptx_files = push_array(scratch.arena, PTXFile *, binary_sections.count); }
+      PTXFile *file = push_array(scratch.arena, PTXFile, 1);
+      SLLStackPush(ptx_files[u64_hash_from_str8(n->v.name)%binary_sections.count], file);
+      file->name = n->v.name;
+      file->path = cuda_ptx_path_from_image_path(arena, params->exe_name, str8_substr(params->exe_data, r1u64(n->v.foff_first, n->v.foff_opl)));
+    }
+  }
+  lane_sync_u64(&ptx_files, 0);
+  for EachNode(n, RDIM_BinarySectionNode, binary_sections.first)
+  {
+    B32 is_ptx_lines = str8_match(n->v.name, str8_lit(".nv_debug_line_sass"), 0);
+    String8 lines = str8_substr(params->exe_data, r1u64(n->v.foff_first, n->v.foff_opl));
+    if(is_ptx_lines || (has_unitless_lines && str8_match(n->v.name, str8_lit(".debug_line"), 0)))
+      for(U64 off = 0, size = 0, base = is_ptx_lines ? raw->sec[DW_SectionKind_Line].data.size : 0; off + sizeof(U32) < lines.size; off += sizeof(U32) + size)
+    {
+      str8_deserial_read(lines, off, &size, sizeof(U32), 1);
+      String8 unit_name = is_ptx_lines ? str8_lit(".nv_debug_ptx_txt") : params->exe_name;
+      if(is_ptx_lines && off == 0)
+      {
+        raw->sec[DW_SectionKind_Line].data = str8_cat(arena, raw->sec[DW_SectionKind_Line].data, lines);
+      }
+      U8 abbrev_table[] = {1, DW_TagKind_CompileUnit, 0, DW_AttribKind_Name, DW_FormKind_String, DW_AttribKind_StmtList, DW_FormKind_Data4, 0, 0, 0};
+      String8List unit_srl = {0};
+      str8_serial_begin(scratch.arena, &unit_srl);
+      U32 *unit_size = str8_serial_push_u32(scratch.arena, &unit_srl, 0);
+      str8_serial_push_u16(scratch.arena, &unit_srl, DW_Version_2);
+      str8_serial_push_u32(scratch.arena, &unit_srl, raw->sec[DW_SectionKind_Abbrev].data.size);
+      str8_serial_push_u8(scratch.arena, &unit_srl, arch_addr_size);
+      str8_serial_push_u8(scratch.arena, &unit_srl, abbrev_table[0]);
+      str8_serial_push_cstr(scratch.arena, &unit_srl, unit_name);
+      str8_serial_push_u32(scratch.arena, &unit_srl, base + off);
+      *unit_size = unit_srl.total_size - sizeof(*unit_size);
+      raw->sec[DW_SectionKind_Info].data   = str8_cat(arena, raw->sec[DW_SectionKind_Info].data, str8_serial_end(scratch.arena, &unit_srl));
+      raw->sec[DW_SectionKind_Abbrev].data = str8_cat(arena, raw->sec[DW_SectionKind_Abbrev].data, str8_array_fixed(abbrev_table));
+    }
+  }
+  
+  ////////////////////////////
   //- rjf: gather unit ranges from .debug_info, .debug_aranges
   //
   Rng1U64Array *unit_info_ranges = 0;
@@ -707,6 +821,19 @@ d2r_convert(Arena *arena, D2R_ConvertParams *params)
       U64 line_info_off = stmt_list->val.u128.u64[0];
       String8 line_info_data = raw->sec[DW_SectionKind_Line].data;
       dw2_read_line_table_header(scratch.arena, raw, ctx, line_info_data, line_info_off, &unit_line_table_headers[unit_idx]);
+      if(ptx_files && line_info_off >= ptx_line_base)
+      {
+        DW2_LineTableFileArray files = unit_line_table_headers[unit_idx].files;
+        for EachIndex(idx, files.count)
+        {
+          String8 name = files.v[idx].file_name;
+          files.v[idx].file_name = str8_zero();
+          for EachNode(file, PTXFile, ptx_files[u64_hash_from_str8(name)%binary_sections.count])
+          {
+            if(str8_match(file->name, name, 0)) { ctx->unit_file = files.v[idx].file_name = file->path; break; }
+          }
+        }
+      }
     }
     lane_sync();
   }
@@ -2992,6 +3119,24 @@ d2r_convert(Arena *arena, D2R_ConvertParams *params)
             String8 name = name_attrib->val.string;
             U64 off = off_attrib->val.u128.u64[0];
             U64 val = val_attrib->val.u128.u64[0];
+            
+            // jj: offset given as a location expression -> operand of its `DW_OP_plus_uconst`
+            switch(off_attrib->val.kind)
+            {
+              default:{}break;
+              case DW_FormKind_ExprLoc:
+              case DW_FormKind_Block1: // NOTE(jj): pre-dwarf4, expressions are plain blocks
+              case DW_FormKind_Block2:
+              case DW_FormKind_Block4:
+              {
+                String8 off_expr = d2r_expr_from_form_val(raw, &off_attrib->val);
+                DW_ExprOp off_opcode = 0;
+                U64 off_operand = 0;
+                U64 off_expr_read_size = str8_deserial_read_struct(off_expr, 0, &off_opcode);
+                off_expr_read_size += str8_deserial_read_uleb128(off_expr, off_expr_read_size, &off_operand);
+                off = (off_opcode == DW_ExprOp_PlusUConst && off_expr_read_size == off_expr.size) ? off_operand : 0;
+              }break;
+            }
 
             // rjf: unpack type
             RDIM_Type *type = 0;
@@ -3250,6 +3395,26 @@ d2r_convert(Arena *arena, D2R_ConvertParams *params)
         }
       }
       
+      //- jj: ptx unit -> ptx language; no voff ranges - the address map leads to the units which are source
+      if(ptx_files && unit_line_table_headers[unit_idx].line_program_off > ptx_line_base)
+      {
+        unit_name = unit_parse_ctx->unit_file;
+        unit_lang = RDI_Language_PTX;
+      }
+      
+      //- jj: no voff ranges from the unit root tag either -> use the extents of its line table
+      else if(unit_voff_ranges.total_count == 0 && unit_line_tables[unit_idx] != 0)
+      {
+        for EachNode(seq_n, RDIM_LineSequenceNode, unit_line_tables[unit_idx]->first_seq)
+        {
+          RDIM_LineSequence *seq = &seq_n->v;
+          if(seq->line_count != 0 && seq->voffs[0] < seq->voffs[seq->line_count])
+          {
+            rdim_rng1u64_chunk_list_push(arena, &unit_voff_ranges, 256, (RDIM_Rng1U64){seq->voffs[0], seq->voffs[seq->line_count]});
+          }
+        }
+      }
+      
       //- rjf: fill top-level unit info
       {
         dst_unit->unit_name     = unit_name;
@@ -3314,6 +3479,10 @@ d2r_convert(Arena *arena, D2R_ConvertParams *params)
       String8                name;
       U64                    name_ref_offs[3];
       RDIM_LocationCaseList  framebase_location_cases;
+#if defined(CUDA_H)
+      CUDA_RegMapFunc       *cuda_reg_map_func;
+      U64                    cuda_func_voff;
+#endif
     };
     D2R_ParentNode *free_parent = 0;
 
@@ -3332,6 +3501,24 @@ d2r_convert(Arena *arena, D2R_ConvertParams *params)
     U64 work_take_idx_ = 0;
     U64 *work_take_idx_ptr = &work_take_idx_;
     lane_sync_u64(&work_take_idx_ptr, 0);
+    
+#if defined(CUDA_H)
+    //- jj: device image -> unpack register map & call frame info
+    CUDA_RegMap cuda_reg_map = {0};
+    String8 cuda_debug_frame = raw->sec[DW_SectionKind_Frame].data;
+    if(arch == Arch_cuda)
+    {
+      for EachNode(n, RDIM_BinarySectionNode, binary_sections.first)
+      {
+        if(str8_match(n->v.name, str8_lit(".nv_debug_info_reg_sass"), 0))
+        {
+          cuda_reg_map = cuda_reg_map_from_data(scratch.arena, str8_substr(params->exe_data, r1u64(n->v.foff_first, n->v.foff_opl)));
+          break;
+        }
+      }
+    }
+#endif
+    
     for(;;)
     {
       U64 work_idx = ins_atomic_u64_inc_eval(work_take_idx_ptr) - 1;
@@ -3520,6 +3707,7 @@ d2r_convert(Arena *arena, D2R_ConvertParams *params)
               DW2_Attrib *attrib = tasks[task_idx].attrib;
               RDIM_LocationCaseList *dst_locations = tasks[task_idx].dst_locations;
               B32 *dst_is_tls_dependent = tasks[task_idx].dst_is_tls_dependent;
+              B32 is_device_location = (arch == Arch_cuda && attrib == location_attrib);
               
               //////////////////////
               //- rjf: gather DWARF location exprs
@@ -3544,7 +3732,271 @@ d2r_convert(Arena *arena, D2R_ConvertParams *params)
                 {
                   locs = dw2_loclist_from_form_val(temp.arena, unit_parse_ctx, raw, attrib->val);
                 }break;
+                case DW_FormKind_Block1:     // NOTE(jj): pre-dwarf4, block -> a location expression
+                case DW_FormKind_Block2:
+                case DW_FormKind_Block4:
+                {
+                  DW2_LocNode *n = push_array(temp.arena, DW2_LocNode, 1);
+                  n->v.expr = d2r_expr_from_form_val(raw, &attrib->val);
+                  n->v.range = r1u64(0, max_U64);
+                  SLLQueuePush(locs.first, locs.last, n);
+                  locs.count += 1;
+                }break;
+                case DW_FormKind_Data4:      // NOTE(jj): pre-dwarf4 device image, constant -> a location list
+                case DW_FormKind_Data8:
+                if(is_device_location)
+                {
+                  locs = dw2_loclist_from_form_val(temp.arena, unit_parse_ctx, raw, attrib->val);
+                }break;
               }
+              
+              //- jj: location vaddr ranges -> voff ranges; an expr outside of a list holds everywhere
+              for EachNode(n, DW2_LocNode, locs.first)
+              {
+                if(n->v.range.min != 0 || n->v.range.max != max_U64)
+                {
+                  n->v.range.min -= base_vaddr;
+                  n->v.range.max -= base_vaddr;
+                }
+              }
+              
+#if defined(CUDA_H)
+              //////////////////////
+              //- jj: convert device location exprs -> RDIM locations
+              // NOTE(jj): a device variable moves between registers & memory as its procedure runs; each stretch of code over which it stays put is one location case
+              if(is_device_location)
+              {
+                //- jj: unpack variable & containing procedure
+                U64 address_class = addrclass_attrib->val.u128.u64[0]; // NOTE(jj): absent on variables located by a list
+                U64 value_size = type ? type->byte_size : 0;
+                CUDA_RegMapFunc *reg_map_func = top_parent ? top_parent->cuda_reg_map_func : 0;
+                U64 func_voff = top_parent ? top_parent->cuda_func_voff : 0;
+                
+                //- jj: convert each expr which is in a device form
+                U64 device_form_count = 0;
+                for EachNode(loc_n, DW2_LocNode, locs.first)
+                {
+                  //- jj: read opcode
+                  String8 expr = loc_n->v.expr;
+                  DW_ExprOp opcode = 0;
+                  U64 expr_off = str8_deserial_read_struct(expr, 0, &opcode);
+                  
+                  //- jj: device form -> location cases
+                  B32 is_device_form = 0;
+                  RDIM_LocationCaseList expr_cases = {0};
+                  switch(opcode)
+                  {
+                    default:{}break;
+                    
+                    //- jj: PTX virtual register -> wherever the register map places it
+                    case DW_ExprOp_RegX:
+                    if(address_class == CUDA_PtxStorageKind_Reg || address_class == CUDA_PtxStorageKind_UReg || address_class == CUDA_PtxStorageKind_Unspecified)
+                    {
+                      U64 regx = 0;
+                      U64 regx_size = str8_deserial_read_uleb128(expr, expr_off, &regx);
+                      String8 ptx_reg_name = cuda_ptx_reg_name_from_dw_regx(temp.arena, regx);
+                      is_device_form = (regx_size != 0 && expr_off + regx_size == expr.size);
+                      if(is_device_form && reg_map_func != 0) for EachIndex(lo_idx, reg_map_func->entries_count)
+                      {
+                        // jj: each live range of the value's low piece -> one case
+                        CUDA_RegMapEntry *lo = &reg_map_func->entries[lo_idx];
+                        if(lo->piece_idx != 0 || !str8_match(lo->ptx_reg_name, ptx_reg_name, 0)) { continue; }
+                        
+                        // jj: 64-bit value -> find the high piece live over the start of that range
+                        CUDA_RegMapEntry *hi = 0;
+                        if(value_size > 4) for EachIndex(hi_idx, reg_map_func->entries_count)
+                        {
+                          CUDA_RegMapEntry *entry = &reg_map_func->entries[hi_idx];
+                          if(entry->piece_idx == 1 && entry->reg_class == lo->reg_class &&
+                             str8_match(entry->ptx_reg_name, ptx_reg_name, 0) &&
+                             contains_1u64(entry->func_off_range, lo->func_off_range.min))
+                          {
+                            hi = entry;
+                            break;
+                          }
+                        }
+                        
+                        // jj: physical location -> RDIM location
+                        RDIM_Location loc = {0};
+                        switch(lo->reg_class)
+                        {
+                          default:{}break;
+                          case CUDA_RegMapClass_RegFull:
+                          {
+                            // NOTE(jj): a value which is one stretch of the register block is located by the first of its
+                            // registers (if that has a code); the evaluator makes an assignable part of the block of it.
+                            loc.kind = RDI_LocationKind_ValBytecodeStream;
+                            if(((hi == 0 && value_size <= 4) || (hi != 0 && hi->value == lo->value+1)) && lo->value < RDI_RegCodeCUDA_rblk0 - RDI_RegCodeCUDA_r0)
+                            {
+                              loc.kind     = RDI_LocationKind_ValReg;
+                              loc.reg_code = RDI_RegCodeCUDA_r0 + lo->value;
+                            }
+                            else if(hi == 0)
+                            {
+                              d2r_cuda_bytecode_push_reg_read(arena, &loc.bytecode, lo->value, 4);
+                            }
+                            else if(hi->value == lo->value+1 && hi->value/64 == lo->value/64)
+                            {
+                              d2r_cuda_bytecode_push_reg_read(arena, &loc.bytecode, lo->value, 8);
+                            }
+                            else
+                            {
+                              d2r_cuda_bytecode_push_reg_read(arena, &loc.bytecode, lo->value, 4);
+                              d2r_cuda_bytecode_push_reg_read(arena, &loc.bytecode, hi->value, 4);
+                              rdim_bytecode_push_uconst(arena, &loc.bytecode, 32);
+                              rdim_bytecode_push_op(arena, &loc.bytecode, RDI_EvalOp_LShift, RDI_EvalTypeGroup_U);
+                              rdim_bytecode_push_op(arena, &loc.bytecode, RDI_EvalOp_BitOr, RDI_EvalTypeGroup_U);
+                            }
+                          }break;
+                          case CUDA_RegMapClass_RegPred:
+                          if((lo->value & 0x7) < 7)
+                          {
+                            loc.kind = RDI_LocationKind_ValBytecodeStream;
+                            rdim_bytecode_push_op(arena, &loc.bytecode, RDI_EvalOp_RegRead, RDI_EncodeRegReadParam(RDI_RegCodeCUDA_p0 + (lo->value & 0x7), 4, 0));
+                          }break;
+                          case CUDA_RegMapClass_MemLocal:
+                          {
+                            loc = d2r_cuda_location_from_segment_offset(arena, RDI_RegCodeCUDA_local_base, lo->value);
+                          }break;
+                          case CUDA_RegMapClass_LMemRegOffset:
+                          {
+                            U32 sp_regno = (lo->value >> 16) & 0xff;
+                            U32 sp_off = lo->value & 0xffff;
+                            loc.kind = RDI_LocationKind_AddrBytecodeStream;
+                            rdim_bytecode_push_op(arena, &loc.bytecode, RDI_EvalOp_RegRead, RDI_EncodeRegReadParam(RDI_RegCodeCUDA_local_base, 8, 0));
+                            d2r_cuda_bytecode_push_reg_read(arena, &loc.bytecode, sp_regno, 4);
+                            rdim_bytecode_push_op(arena, &loc.bytecode, RDI_EvalOp_Add, RDI_EvalTypeGroup_U);
+                            rdim_bytecode_push_uconst(arena, &loc.bytecode, sp_off);
+                            rdim_bytecode_push_op(arena, &loc.bytecode, RDI_EvalOp_Add, RDI_EvalTypeGroup_U);
+                          }break;
+                        }
+                        if(loc.kind != RDI_LocationKind_NULL)
+                        {
+                          RDIM_Rng1U64 voff_range = {func_voff + lo->func_off_range.min, func_voff + Min(lo->func_off_range.max, hi ? hi->func_off_range.max : max_U64)}; // jj: high piece moves -> no case; its register would be stale
+                          rdim_location_case_list_push(temp.arena, &expr_cases, loc, voff_range);
+                        }
+                      }
+                    }break;
+                    
+                    //- jj: frame offset -> local memory, off of the CFA of each call frame info row
+                    case DW_ExprOp_FBReg:
+                    if(address_class == CUDA_PtxStorageKind_Local || address_class == CUDA_PtxStorageKind_Frame || address_class == CUDA_PtxStorageKind_Unspecified)
+                    {
+                      // jj: read frame offset, then the nops & constant adds which may follow it
+                      S64 frame_off = 0;
+                      U64 frame_off_size = str8_deserial_read_sleb128(expr, expr_off, &frame_off);
+                      B32 expr_is_good = (frame_off_size != 0);
+                      expr_off += frame_off_size;
+                      for(;expr_off < expr.size;)
+                      {
+                        DW_ExprOp op = 0;
+                        U64 addend = 0;
+                        U64 addend_size = 0;
+                        expr_off += str8_deserial_read_struct(expr, expr_off, &op);
+                        if(op == DW_ExprOp_PlusUConst)
+                        {
+                          addend_size = str8_deserial_read_uleb128(expr, expr_off, &addend);
+                        }
+                        if(op != DW_ExprOp_Nop && addend_size == 0)
+                        {
+                          expr_is_good = 0;
+                          break;
+                        }
+                        expr_off += addend_size;
+                        frame_off += (S64)addend;
+                      }
+                      
+                      // jj: each row of the procedure's call frame info -> one case
+                      U64 rows_count = 0;
+                      CUDA_CfiRow *rows = 0;
+                      if(expr_is_good)
+                      {
+                        rows = cuda_cfi_rows_from_vaddr(temp.arena, cuda_debug_frame, base_vaddr + func_voff, &rows_count);
+                      }
+                      for EachIndex(row_idx, rows_count)
+                      {
+                        CUDA_CfiRow *row = &rows[row_idx];
+                        if(row->cfa_regno >= CUDA_REG_COUNT) { continue; }
+                        U32 cfa_reg_off = (U32)(row->cfa_off + frame_off);
+                        RDIM_Location loc = {RDI_LocationKind_AddrBytecodeStream};
+                        rdim_bytecode_push_op(arena, &loc.bytecode, RDI_EvalOp_RegRead, RDI_EncodeRegReadParam(RDI_RegCodeCUDA_local_base, 8, 0));
+                        d2r_cuda_bytecode_push_reg_read(arena, &loc.bytecode, row->cfa_regno, 4);
+                        rdim_bytecode_push_uconst(arena, &loc.bytecode, cfa_reg_off);
+                        rdim_bytecode_push_op(arena, &loc.bytecode, RDI_EvalOp_Add, RDI_EvalTypeGroup_U);
+                        rdim_bytecode_push_uconst(arena, &loc.bytecode, CUDA_SEG_ADDR_OFF_MASK);
+                        rdim_bytecode_push_op(arena, &loc.bytecode, RDI_EvalOp_BitAnd, RDI_EvalTypeGroup_U);
+                        rdim_bytecode_push_op(arena, &loc.bytecode, RDI_EvalOp_Add, RDI_EvalTypeGroup_U);
+                        RDIM_Rng1U64 voff_range = {row->vaddr_range.min - base_vaddr, row->vaddr_range.max - base_vaddr};
+                        rdim_location_case_list_push(temp.arena, &expr_cases, loc, voff_range);
+                        is_device_form = 1;
+                      }
+                    }break;
+                    
+                    //- jj: segment offset -> address off of the segment's base register
+                    case DW_ExprOp_Addr:
+                    if(expr.size == expr_off + unit_parse_ctx->addr_size)
+                    {
+                      U64 seg_off = 0;
+                      str8_deserial_read(expr, expr_off, &seg_off, unit_parse_ctx->addr_size, unit_parse_ctx->addr_size);
+                      RDIM_Location loc = {0};
+                      switch(address_class)
+                      {
+                        default:{}break;
+                        case CUDA_PtxStorageKind_Param:
+                        case CUDA_PtxStorageKind_IParam:
+                        case CUDA_PtxStorageKind_OParam:
+                        {
+                          loc = d2r_cuda_location_from_segment_offset(arena, RDI_RegCodeCUDA_param_base, seg_off);
+                        }break;
+                        case CUDA_PtxStorageKind_Local:
+                        case CUDA_PtxStorageKind_Frame:
+                        {
+                          loc = d2r_cuda_location_from_segment_offset(arena, RDI_RegCodeCUDA_local_base, seg_off);
+                        }break;
+                        case CUDA_PtxStorageKind_Shared:
+                        {
+                          loc = d2r_cuda_location_from_segment_offset(arena, RDI_RegCodeCUDA_shared_base, seg_off);
+                        }break;
+                        case CUDA_PtxStorageKind_Unspecified: // NOTE(jj): absolute address, *not* an offset into the image
+                        case CUDA_PtxStorageKind_Const:
+                        case CUDA_PtxStorageKind_Global:
+                        case CUDA_PtxStorageKind_Generic:
+                        {
+                          loc.kind = RDI_LocationKind_AddrBytecodeStream;
+                          rdim_bytecode_push_uconst(arena, &loc.bytecode, seg_off);
+                        }break;
+                      }
+                      if(loc.kind != RDI_LocationKind_NULL)
+                      {
+                        RDIM_Rng1U64 voff_range = {0, max_U64};
+                        rdim_location_case_list_push(temp.arena, &expr_cases, loc, voff_range);
+                        is_device_form = 1;
+                      }
+                    }break;
+                  }
+                  
+                  //- jj: collect cases within the expr's range
+                  for EachNode(case_n, RDIM_LocationCase, expr_cases.first)
+                  {
+                    RDIM_Rng1U64 voff_range = {Max(case_n->voff_range.min, loc_n->v.range.min), Min(case_n->voff_range.max, loc_n->v.range.max)};
+                    if(voff_range.min < voff_range.max)
+                    {
+                      rdim_location_case_list_push(arena, dst_locations, case_n->location, voff_range);
+                    }
+                  }
+                  if(is_device_form)
+                  {
+                    device_form_count += 1;
+                  }
+                }
+                
+                //- jj: any device form, or a list only this path gathers -> nothing is left to convert below
+                if(device_form_count != 0 || attrib->val.kind == DW_FormKind_Data4 || attrib->val.kind == DW_FormKind_Data8)
+                {
+                  MemoryZeroStruct(&locs);
+                }
+              }
+#endif
               
               //////////////////////
               //- rjf: convert DWARF location exprs -> RDIM locations
@@ -4240,7 +4692,7 @@ d2r_convert(Arena *arena, D2R_ConvertParams *params)
                   
                   //- rjf: collect
                   {
-                    RDIM_Rng1U64 voff_range = {range.min - base_vaddr, range.max - base_vaddr};
+                    RDIM_Rng1U64 voff_range = {range.min, range.max};
                     if(bytecode_is_framebase_dependent)
                     {
                       voff_range.min = Max(voff_range.min, framebase_voff_range.min);
@@ -4606,6 +5058,19 @@ d2r_convert(Arena *arena, D2R_ConvertParams *params)
             {
               n->framebase_location_cases = top_parent->framebase_location_cases;
             }
+#if defined(CUDA_H)
+            // jj: device procedure -> its register map; anything else inherits its parent's
+            if(arch == Arch_cuda && tag.kind == DW_TagKind_SubProgram && lopc_attrib != &dw2_attrib_nil)
+            {
+              n->cuda_reg_map_func = cuda_reg_map_func_from_name(&cuda_reg_map, link_name.size != 0 ? link_name : name);
+              n->cuda_func_voff = lopc_attrib->val.addr - base_vaddr;
+            }
+            else
+            {
+              n->cuda_reg_map_func = top_parent ? top_parent->cuda_reg_map_func : 0;
+              n->cuda_func_voff = top_parent ? top_parent->cuda_func_voff : 0;
+            }
+#endif
             SLLStackPush(top_parent, n);
           }
           

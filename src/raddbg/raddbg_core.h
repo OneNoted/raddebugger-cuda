@@ -18,7 +18,21 @@ enum
   RD_EvalSpaceKind_MetaCtrlEntity,
   RD_EvalSpaceKind_MetaCallStack,
   RD_EvalSpaceKind_MetaUnattachedProcess,
+  RD_EvalSpaceKind_MetaGpuThreads,
+  RD_EvalSpaceKind_GpuThreadRegs,
   RD_EvalSpaceKind_MetaCallStackTree,
+};
+
+////////////////////////////////
+//~ jj: GPU Thread Info Types
+
+typedef struct RD_GpuLocation RD_GpuLocation;
+struct RD_GpuLocation
+{
+  String8 string;
+  B32 has_line;
+  String8 procedure_name;
+  U64 procedure_off;
 };
 
 ////////////////////////////////
@@ -739,6 +753,21 @@ internal C_Key rd_key_from_eval_space_range(E_Space space, Rng1U64 range, B32 ze
 
 //- rjf: space -> entire range
 internal Rng1U64 rd_whole_range_from_eval_space(E_Space space);
+
+////////////////////////////////
+//~ jj: GPU Thread Info Extraction
+
+//- jj: device state table reads
+internal B32 rd_gpu_info_read(D_Entity *process, U64 vaddr, void *out, U64 size);
+internal CUDA_InfoHeader rd_gpu_info_header_from_process(D_Entity *process);
+#define rd_gpu_info_read_struct(process, vaddr, ptr) rd_gpu_info_read((process), (vaddr), (ptr), sizeof(*(ptr)))
+
+//- jj: code address -> location
+internal RD_GpuLocation rd_gpu_location_from_process_vaddr(Arena *arena, D_Entity *process, U64 vaddr);
+
+//- jj: coordinates -> string
+internal U64 rd_gpu_dim_count_from_extent(CUDA_Dim3 extent);
+internal String8 rd_string_from_gpu_coords(Arena *arena, CUDA_Dim3 coords, U64 dim_count);
 
 ////////////////////////////////
 //~ rjf: Evaluation Visualization

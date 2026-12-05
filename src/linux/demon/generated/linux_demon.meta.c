@@ -36,5 +36,12 @@ str8_lit_comp("longjmp_target"),
 str8_lit_comp("setjmp"),
 };
 
+String8 lnx_dmn_cuda_pipe_names[3] =
+{
+str8_lit_comp("pipe.1000.999"),
+str8_lit_comp("pipe.999.1000"),
+str8_lit_comp("pipe.1001.1002"),
+};
+
 C_LINKAGE_END
 
