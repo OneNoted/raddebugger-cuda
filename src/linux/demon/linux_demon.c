@@ -1913,9 +1913,12 @@ dmn_ctrl_run(Arena *arena, DMN_CtrlCtx *ctx, DMN_RunCtrls *ctrls)
           }
           
           ////////////////////////
-          //- rjf: trap signal
+          // A new thread can report PTRACE_EVENT_STOP with SIGSTOP instead of SIGTRAP.
+          // Match it with the clone in either order, or the wait loop will never drain.
           //
-          if(wstopsig == SIGTRAP)
+          B32 initial_thread_stop = (event_code == PTRACE_EVENT_STOP &&
+                                     (thread == 0 || thread->state == LNX_DMN_ThreadState_PendingCreation));
+          if(wstopsig == SIGTRAP || initial_thread_stop)
           {
             switch(event_code)
             {
@@ -2241,9 +2244,10 @@ dmn_ctrl_run(Arena *arena, DMN_CtrlCtx *ctx, DMN_RunCtrls *ctrls)
               //
               case PTRACE_EVENT_CLONE:
               {
-                pid_t new_tid = 0;
-                if(LNX_RETRY_ON_EINTR(ptrace(PTRACE_GETEVENTMSG, wait_id, 0, &new_tid)) >= 0)
+                unsigned long clone_msg = 0;
+                if(LNX_RETRY_ON_EINTR(ptrace(PTRACE_GETEVENTMSG, wait_id, 0, &clone_msg)) >= 0)
                 {
+                  pid_t new_tid = (pid_t)clone_msg;
                   // rjf: first, check if we have already seen a stop event for this TID. if so,
                   // remove from pre-clone stop thread ID List.
                   B32 already_stopped = 0;
