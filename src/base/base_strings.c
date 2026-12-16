@@ -3277,6 +3277,11 @@ str8_buffer_write_string_list(String8Node *buf, U64 *pos, String8List list)
 # define XXH_INLINE_ALL
 # define XXH_IMPLEMENTATION
 # define XXH_STATIC_LINKING_ONLY
+// GCC -O2 can misread U64 keys through xxHash's unaligned U32 loads.
+// Use the memcpy implementation so DWARF abbreviation IDs hash consistently.
+# if COMPILER_GCC && !defined(XXH_FORCE_MEMORY_ACCESS)
+#  define XXH_FORCE_MEMORY_ACCESS 0
+# endif
 # include "third_party/xxHash/xxhash.h"
 #endif
 #pragma pop_macro("__cpuid")
