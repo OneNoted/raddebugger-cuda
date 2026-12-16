@@ -1,3 +1,46 @@
+# RAD Debugger with CUDA on Linux
+
+This repository adds experimental CUDA debugging to
+[RAD Debugger](https://github.com/EpicGames/raddebugger) on Linux x64.
+Build `cuda-debugger-dev` for CUDA support. The `master` branch tracks upstream,
+and the upstream releases linked below omit these changes.
+
+You can set breakpoints in kernels, step through device code, inspect locals
+and registers, and explore active warps in **GPU Threads** and **GPU Map**.
+The debugger supports one CUDA process at a time.
+
+## Try a kernel
+
+Install the [Linux build dependencies](#linux-x64). To debug the sample, you
+also need an NVIDIA GPU, a driver that supports batched CUDA debugger state,
+and `nvcc` from the CUDA Toolkit. The debugger uses `nvdisasm` for native GPU
+disassembly. The CUDA headers needed to build the debugger are included.
+
+From the repository root, run
+
+```sh
+./build.sh raddbg
+nvcc -g -G -o build/mule_cuda src/mule/mule_cuda.cu
+./build/raddbg build/mule_cuda saxpy
+```
+
+Open [mule_cuda.cu](src/mule/mule_cuda.cu), set a breakpoint on
+`float xi = x[i];` inside `saxpy`, then run the target. At the breakpoint,
+inspect `i` and step into `scale_value`.
+
+Run [the hardware regression suite](src/scratch/cuda_regress.sh) with
+`src/scratch/cuda_regress.sh`. Some tests use instruction offsets specific
+to the GPU and compiler. The suite has been tested on an RTX 5090 with
+CUDA 13.5.
+
+[Report CUDA issues here](https://github.com/OneNoted/raddebugger-cuda/issues).
+Please include the GPU model, driver and toolkit versions, and a small
+reproducer. When redistributing binaries, include the [project license](LICENSE)
+and the copyright notices, terms and disclaimers from both
+[NVIDIA headers](src/third_party/cuda_debugger/README.md).
+
+---
+
 # The RAD Debugger Project
 
 _**NOTE:** This README does not document usage instructions and tips for the
