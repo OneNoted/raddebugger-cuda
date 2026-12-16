@@ -455,6 +455,7 @@ internal U64 lnx_dmn_cuda_read_param_memory(U64 lane_id, U64 off, void *dst, U64
 
 //- jj: layer init
 internal void lnx_dmn_cuda_init(void);
+internal void lnx_dmn_cuda_init_session_resources(void);
 
 //- jj: debuggee lifetime
 internal void lnx_dmn_cuda_notify_host_module_load(LNX_DMN_Process *process, String8 module_path, U64 base_vaddr);

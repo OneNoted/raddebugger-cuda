@@ -53,6 +53,7 @@ global CUDA_DASM_State *cuda_dasm_state = 0;
 //~ jj: Main Layer Initialization
 
 internal void cuda_dasm_init(void);
+internal void cuda_dasm_init_cache(void);
 
 ////////////////////////////////
 //~ jj: Configuration

@@ -1703,11 +1703,17 @@ lnx_dmn_cuda_init(void)
   Arena *arena = arena_alloc();
   lnx_dmn_cuda_state = push_array(arena, LNX_DMN_CudaState, 1);
   lnx_dmn_cuda_state->arena          = arena;
-  lnx_dmn_cuda_state->session_arena  = arena_alloc();
-  lnx_dmn_cuda_state->stop_arena     = arena_alloc();
   lnx_dmn_cuda_state->mutex          = mutex_alloc();
   lnx_dmn_cuda_state->max_threads    = 16;
   for EachElement(idx, lnx_dmn_cuda_state->pipe_fds) { lnx_dmn_cuda_state->pipe_fds[idx] = -1; }
+  lnx_dmn_cuda_state->child_event_fd = -1;
+}
+
+internal void
+lnx_dmn_cuda_init_session_resources(void)
+{
+  lnx_dmn_cuda_state->session_arena  = arena_alloc();
+  lnx_dmn_cuda_state->stop_arena     = arena_alloc();
   lnx_dmn_cuda_state->child_event_fd = eventfd(0, EFD_NONBLOCK|EFD_CLOEXEC);
   
   //- jj: delete what has been in the cache folder for more than a week: ptx texts, & what a debugger which was killed left
@@ -1734,6 +1740,11 @@ lnx_dmn_cuda_notify_host_module_load(LNX_DMN_Process *process, String8 module_pa
 {
   if(str8_match(str8_skip_last_slash(module_path), str8_lit("libcuda.so"), StringMatchFlag_RightSideSloppy)) MutexScope(lnx_dmn_cuda_state->mutex)
   {
+    if(lnx_dmn_cuda_state->session_arena == 0)
+    {
+      lnx_dmn_cuda_init_session_resources();
+    }
+
     //- jj: only one CUDA debuggee at a time is supported
     if(lnx_dmn_cuda_state->process != 0)
     {
@@ -2335,13 +2346,14 @@ lnx_dmn_cuda_handle_stop(Arena *arena, DMN_EventList *events, DMN_RunCtrls *ctrl
             if(!(event.cases.elfImageLoaded.properties & CUDBG_ELF_IMAGE_PROPERTIES_SYSTEM) && sizeof(ELF_Hdr64) <= event.cases.elfImageLoaded.size && event.cases.elfImageLoaded.size < GB(1))
             {
               // jj: fetch the image, with its code & debug info relocated to device addresses
-              String8 image = str8(push_array(temp.arena, U8, event.cases.elfImageLoaded.size), event.cases.elfImageLoaded.size);
+              String8 image = str8(push_array_no_zero(temp.arena, U8, event.cases.elfImageLoaded.size), event.cases.elfImageLoaded.size);
               CUDBGResult image_result = lnx_dmn_cudbg.getElfImageByHandle(event.cases.elfImageLoaded.dev, event.cases.elfImageLoaded.handle, CUDBG_ELF_IMAGE_TYPE_RELOCATED, image.str, image.size);
+              if(image_result != CUDBG_SUCCESS) { break; }
               ELF_Bin bin = elf_bin_from_data(temp.arena, image);
-              B32 image_is_good = (image_result == CUDBG_SUCCESS && bin.hdr.e_machine == ELF_MachineKind_CUDA);
+              if(bin.hdr.e_machine != ELF_MachineKind_CUDA) { break; }
               
               // jj: find the image's code sections
-              ELF_Shdr64 **code_shdrs = push_array(temp.arena, ELF_Shdr64 *, bin.shdrs.count);
+              ELF_Shdr64 **code_shdrs = push_array_no_zero(temp.arena, ELF_Shdr64 *, bin.shdrs.count);
               U64 code_shdrs_count = 0;
               for EachIndex(shdr_idx, bin.shdrs.count)
               {
@@ -2353,10 +2365,24 @@ lnx_dmn_cuda_handle_stop(Arena *arena, DMN_EventList *events, DMN_RunCtrls *ctrl
                 }
               }
               
+              if(code_shdrs_count == 0) { break; }
+
+              // Symbols, the executable name and PTX are shared by all stretches of this image.
+              LNX_DMN_CudaSymbolArray image_symbols = lnx_dmn_cuda_symbols_from_elf_bin(temp.arena, image, &bin, ELF_ShType_Symtab);
+              String8 stem = str8_copy(temp.arena, str8_skip_last_slash(full_path_from_path(temp.arena, str8f(temp.arena, "/proc/%d/exe", lnx_dmn_cuda_state->process->pid))));
+              for EachIndex(idx, stem.size)
+              {
+                if(!char_is_alpha(stem.str[idx]) && !char_is_digit(stem.str[idx], 10) && stem.str[idx] != '_')
+                {
+                  stem.str[idx] = '_';
+                }
+              }
+              B32 ptx_processed = 0;
+
               // jj: each stretch of addresses which has code of the image -> one module
               // NOTE(jj): a device has several places for code, far apart, & a large image is spread over them; a stretch's image is a copy in which no other code has an address
               U64 stretch_size_max = MB(256);
-              for(Rng1U64 vaddr_range = {0}; image_is_good;)
+              for(Rng1U64 vaddr_range = {0};;)
               {
                 // jj: the stretch begins at the lowest code past the last one
                 U64 stretch_min = max_U64;
@@ -2374,8 +2400,9 @@ lnx_dmn_cuda_handle_stop(Arena *arena, DMN_EventList *events, DMN_RunCtrls *ctrl
                 
                 // jj: keep a flat copy of the stretch's code; take the addresses of all other code out of the module's image
                 // NOTE(jj): code reads are answered from the copy; a device only answers while suspended, & refuses reads which touch the gaps between functions
+                Temp stretch_temp = temp_begin(temp.arena);
                 Arena *module_arena = arena_alloc();
-                String8 module_image = str8_copy(temp.arena, image);
+                String8 module_image = image;
                 vaddr_range = r1u64(stretch_min, stretch_min);
                 for EachIndex(idx, code_shdrs_count)
                 {
@@ -2383,6 +2410,10 @@ lnx_dmn_cuda_handle_stop(Arena *arena, DMN_EventList *events, DMN_RunCtrls *ctrl
                   vaddr_range.max = Max(vaddr_range.max, is_in_stretch ? code_shdrs[idx]->sh_addr + code_shdrs[idx]->sh_size : 0);
                   if(!is_in_stretch)
                   {
+                    if(module_image.str == image.str)
+                    {
+                      module_image = str8_copy(temp.arena, image);
+                    }
                     ((ELF_Shdr64 *)(module_image.str + bin.hdr.e_shoff))[code_shdrs[idx] - bin.shdrs.v].sh_addr = 0;
                   }
                 }
@@ -2397,11 +2428,10 @@ lnx_dmn_cuda_handle_stop(Arena *arena, DMN_EventList *events, DMN_RunCtrls *ctrl
                 }
                 
                 // jj: gather the image's function symbols
-                LNX_DMN_CudaSymbolArray image_symbols = lnx_dmn_cuda_symbols_from_elf_bin(temp.arena, image, &bin, ELF_ShType_Symtab);
-                LNX_DMN_CudaSymbolArray symbols = {push_array(module_arena, LNX_DMN_CudaSymbol, image_symbols.count)};
+                LNX_DMN_CudaSymbolArray symbols = {push_array_no_zero(module_arena, LNX_DMN_CudaSymbol, image_symbols.count)};
                 for EachIndex(idx, image_symbols.count)
                 {
-                  if(image_symbols.v[idx].type == ELF_SymType_Func)
+                  if(image_symbols.v[idx].type == ELF_SymType_Func && contains_1u64(vaddr_range, image_symbols.v[idx].vaddr_range.min))
                   {
                     symbols.v[symbols.count] = image_symbols.v[idx];
                     symbols.v[symbols.count].name = str8_copy(module_arena, image_symbols.v[idx].name);
@@ -2410,19 +2440,11 @@ lnx_dmn_cuda_handle_stop(Arena *arena, DMN_EventList *events, DMN_RunCtrls *ctrl
                 }
                 
                 // jj: store the module's image where the debug info layer can find it, named after the program & its own contents
-                String8 stem = str8_copy(temp.arena, str8_skip_last_slash(full_path_from_path(temp.arena, str8f(temp.arena, "/proc/%d/exe", lnx_dmn_cuda_state->process->pid))));
-                for EachIndex(idx, stem.size)
-                {
-                  if(!char_is_alpha(stem.str[idx]) && !char_is_digit(stem.str[idx], 10) && stem.str[idx] != '_')
-                  {
-                    stem.str[idx] = '_';
-                  }
-                }
                 String8 path = str8f(module_arena, "%S/%S.%016I64x.%u.cuda.elf", lnx_dmn_cuda_state->cache_folder, stem, u64_hash_from_str8(module_image), get_process_info()->pid);
                 B32 good = (properties_from_file_path(path).size == module_image.size || write_data_to_file_path(path, module_image));
                 
                 // jj: image has ptx -> store it too, as text: its lines end in NULs
-                if(good) for EachIndex(shdr_idx, bin.shdrs.count)
+                if(good && !ptx_processed) for EachIndex(shdr_idx, bin.shdrs.count)
                 {
                   ELF_Shdr64 *shdr = &bin.shdrs.v[shdr_idx];
                   if(cuda_section_name_is_ptx(elf_name_from_shdr64(image, &bin, shdr)))
@@ -2439,6 +2461,8 @@ lnx_dmn_cuda_handle_stop(Arena *arena, DMN_EventList *events, DMN_RunCtrls *ctrl
                   }
                 }
                 
+                ptx_processed |= good;
+
                 // jj: good -> allocate module, report
                 if(good)
                 {
@@ -2471,6 +2495,7 @@ lnx_dmn_cuda_handle_stop(Arena *arena, DMN_EventList *events, DMN_RunCtrls *ctrl
                 {
                   arena_release(module_arena);
                 }
+                temp_end(stretch_temp);
               }
             }break;
             

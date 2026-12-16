@@ -11,6 +11,12 @@ cuda_dasm_init(void)
   cuda_dasm_state = push_array(arena, CUDA_DASM_State, 1);
   cuda_dasm_state->arena       = arena;
   cuda_dasm_state->mutex       = mutex_alloc();
+}
+
+internal void
+cuda_dasm_init_cache(void)
+{
+  Arena *arena = cuda_dasm_state->arena;
   cuda_dasm_state->slots_count = 16384;
   cuda_dasm_state->slots       = push_array(arena, CUDA_DASM_Node *, cuda_dasm_state->slots_count);
   
@@ -148,6 +154,10 @@ cuda_dasm_inst_from_code(Arena *arena, U64 vaddr, String8 code, DASM_Syntax synt
   };
   if(code.size >= CUDA_INSTRUCTION_SIZE) MutexScope(cuda_dasm_state->mutex)
   {
+    if(cuda_dasm_state->slots == 0)
+    {
+      cuda_dasm_init_cache();
+    }
     Temp scratch = scratch_begin(&arena, 1);
     
     //- jj: look up instruction in cache
@@ -209,7 +219,8 @@ cuda_dasm_inst_from_code(Arena *arena, U64 vaddr, String8 code, DASM_Syntax synt
     }
     
     //- jj: cache each instruction which the tool printed, as `/*<hex address>*/ <text>;`
-    String8List lines = str8_split_by_string_chars(scratch.arena, text, str8_lit("\n"), 0);
+    String8List lines = {0};
+    if(text.size != 0) { lines = str8_split_by_string_chars(scratch.arena, text, str8_lit("\n"), 0); }
     for EachNode(line_n, String8Node, lines.first)
     {
       // jj: unpack line
