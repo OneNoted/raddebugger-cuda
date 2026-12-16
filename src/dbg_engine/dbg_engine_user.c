@@ -1586,14 +1586,43 @@ d_push_active_dbgi_key_list(Arena *arena)
 //- rjf: per-run caches
 
 internal U64
-d_cached_rip_from_thread(D_Entity *thread)
+d_cached_ip_from_thread_frame_idx(D_Entity *thread, U64 frame_idx)
 {
-  U64 result = d_cached_rip_from_thread_unwind(thread, 0);
+  U64 result = 0;
+  if(frame_idx == 0)
+  {
+    result = d_cached_ip_from_thread(thread->handle);
+  }
+  else
+  {
+    Access *access = access_open();
+    D_CallStack callstack = d_call_stack_from_thread(access, thread->handle, 1, 0);
+    if(callstack.frames_count != 0)
+    {
+      ARCH_Info *arch_info = arch_info_from_arch(thread->arch);
+      result = arch_ip_from_reg_block(arch_info, callstack.frames[frame_idx%callstack.frames_count].regs);
+    }
+    access_close(access);
+  }
   return result;
 }
 
 internal U64
-d_cached_rip_from_thread_unwind(D_Entity *thread, U64 unwind_count)
+d_cached_cfa_from_thread_frame_idx(D_Entity *thread, U64 frame_idx)
+{
+  U64 cfa = 0;
+  Access *access = access_open();
+  D_CallStack callstack = d_call_stack_from_thread(access, thread->handle, 1, 0);
+  if(callstack.frames_count != 0)
+  {
+    cfa = callstack.frames[frame_idx%callstack.frames_count].cfa;
+  }
+  access_close(access);
+  return cfa;
+}
+
+internal U64
+d_cached_ip_from_thread_unwind(D_Entity *thread, U64 unwind_count)
 {
   U64 result = 0;
   if(unwind_count == 0)
@@ -1793,7 +1822,7 @@ d_tick(Arena *arena, D_TargetArray *targets, D_BreakpointArray *breakpoints, D_P
       D_Event *event = &event_n->v;
       log_infof("ctrl_event:\n{\n");
       log_infof("kind: \"%S\"\n", d_string_from_event_kind(event->kind));
-      log_infof("entity_id: %u\n", event->entity_id);
+      log_infof("os_id: %u\n", event->os_id);
       switch(event->kind)
       {
         default:{}break;
@@ -1840,20 +1869,6 @@ d_tick(Arena *arena, D_TargetArray *targets, D_BreakpointArray *breakpoints, D_P
       log_infof("}\n\n");
     }
     
-    //- rjf: clear tls base cache
-    if((d_user_state->tls_base_cache_reggen_idx != new_reg_gen ||
-        d_user_state->tls_base_cache_memgen_idx != new_mem_gen) &&
-       !d_ctrl_targets_running())
-    {
-      d_user_state->tls_base_cache_gen += 1;
-      D_RunTLSBaseCache *cache = &d_user_state->tls_base_caches[d_user_state->tls_base_cache_gen%ArrayCount(d_user_state->tls_base_caches)];
-      arena_clear(cache->arena);
-      cache->slots_count = 0;
-      cache->slots = 0;
-      d_user_state->tls_base_cache_reggen_idx = new_reg_gen;
-      d_user_state->tls_base_cache_memgen_idx = new_mem_gen;
-    }
-    
     //- rjf: clear locals cache
     if(d_user_state->locals_cache_reggen_idx != new_reg_gen &&
        !d_ctrl_targets_running())
@@ -1894,7 +1909,9 @@ d_tick(Arena *arena, D_TargetArray *targets, D_BreakpointArray *breakpoints, D_P
         D_Entity *thread = threads.v[idx];
         if(thread->is_frozen)
         {
-          str8_list_push(scratch.arena, &strings, str8_struct(&thread->id));
+          str8_list_push(scratch.arena, &strings, str8_struct(&thread->handle.server_id));
+          str8_list_push(scratch.arena, &strings, str8_struct(&thread->handle.controller_kind));
+          str8_list_push(scratch.arena, &strings, str8_struct(&thread->os_id));
           str8_list_push(scratch.arena, &strings, str8_struct(&thread->is_frozen));
         }
       }
@@ -1906,13 +1923,13 @@ d_tick(Arena *arena, D_TargetArray *targets, D_BreakpointArray *breakpoints, D_P
         str8_list_push(scratch.arena, &strings, str8_struct(&bp->pt));
         str8_list_push(scratch.arena, &strings, bp->vaddr_expr);
         str8_list_push(scratch.arena, &strings, bp->condition);
+        str8_list_push(scratch.arena, &strings, str8_struct(&bp->size));
       }
     }
     
     // rjf: join & hash to produce result
     String8 string = str8_list_join(scratch.arena, &strings, 0);
-    XXH128_hash_t hash = XXH3_128bits(string.str, string.size);
-    MemoryCopy(&ctrl_param_state_hash, &hash, sizeof(ctrl_param_state_hash));
+    ctrl_param_state_hash = u128_hash_from_str8(string);
   }
   
   //////////////////////////////
@@ -2455,8 +2472,8 @@ d_tick(Arena *arena, D_TargetArray *targets, D_BreakpointArray *breakpoints, D_P
           if(pid != 0)
           {
             D_Msg *msg = d_msg_list_push(scratch.arena, &ctrl_msgs);
-            msg->kind      = D_MsgKind_Attach;
-            msg->entity_id = pid;
+            msg->kind  = D_MsgKind_Attach;
+            msg->os_id = pid;
             MemoryCopyArray(msg->exception_code_filters, exception_code_filters);
             msg->auto_download_debug_info = auto_download_debug_info;
           }

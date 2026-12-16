@@ -7,6 +7,65 @@
 #include "eval2/generated/eval2.meta.c"
 
 ////////////////////////////////
+//~ rjf: Basics
+
+internal String8
+e2_name_from_eval_op(RDI_EvalOp op)
+{
+  String8 result = {0};
+  switch(op)
+  {
+    default:{}break;
+#define X(name) case RDI_EvalOp_##name:{result = s(#name);}break;
+    RDI_EvalOp_XList
+#undef X
+    case E2_EvalOp_SetSpaceID:{result = s("SetSpaceID");}break;
+    case E2_EvalOp_LeafBytecode:{result = s("LeafBytecode");}break;
+  }
+  return result;
+}
+
+internal String8
+e2_raw_identifier_from_tick_escaped(Arena *arena, String8 string)
+{
+  String8 result = string;
+  if(str8_match(str8_prefix(string, 1), s("`"), 0) &&
+     str8_match(str8_postfix(string, 1), s("`"), 0))
+  {
+    Temp scratch = scratch_begin(&arena, 1);
+    String8List parts = {0};
+    String8 string_content = str8_skip(str8_chop(string, 1), 1);
+    U64 start_off = 0;
+    for(U64 off = 0; off <= string_content.size; off += 1)
+    {
+      if(off == string_content.size || (off+1 < string_content.size && string_content.str[off] == '\\'))
+      {
+        String8 part = str8_substr(string_content, r1u64(start_off, off));
+        str8_list_push(scratch.arena, &parts, part);
+        if(off+1 < string_content.size) switch(string_content.str[off+1])
+        {
+          default:{}break;
+          case '`':
+          {
+            str8_list_push(scratch.arena, &parts, s("`"));
+            off += 1;
+          }break;
+          case '\\':
+          {
+            str8_list_push(scratch.arena, &parts, s("\\"));
+            off += 1;
+          }break;
+        }
+        start_off = off+1;
+      }
+    }
+    result = str8_list_join(arena, &parts, 0);
+    scratch_end(scratch);
+  }
+  return result;
+}
+
+////////////////////////////////
 //~ rjf: Space -> Memory Map Helpers
 
 internal void
@@ -32,6 +91,7 @@ e2_space_map_push(Arena *arena, E2_SpaceMap *map, E2_SpaceID space_id, Rng1U64 a
   {
     node = push_array(arena, E2_SpaceMapNode, 1);
     SLLStackPush(map->slots[slot_idx], node);
+    node->space_id = space_id;
   }
   memory_map_push(arena, &node->memory_map, addr_range, data);
 }
@@ -40,6 +100,7 @@ internal U64
 e2_space_map_read(E2_SpaceMap *map, E2_SpaceID space_id, Rng1U64 addr_range, void *out)
 {
   U64 result = 0;
+  if(map->slots_count != 0)
   {
     U64 hash = u64_hash_from_str8(str8_struct(&space_id));
     U64 slot_idx = hash%map->slots_count;
@@ -321,6 +382,22 @@ e2_cons_type_node_from_params(E2_ConsTypeParams *params)
   // rjf: if node wasn't found -> push into the map
   if(node == 0)
   {
+    // rjf: pick architecture
+    Arch arch = params->arch;
+    if(arch == Arch_Null)
+    {
+      arch = Arch_CURRENT;
+      for(E2_TypeKey k = params->direct; !e2_type_key_match(k, e2_type_key_zero()); k = e2_type_key_direct(k))
+      {
+        Arch k_arch = e2_arch_from_type_key(k);
+        if(k_arch != Arch_Null)
+        {
+          arch = k_arch;
+          break;
+        }
+      }
+    }
+    
     // rjf: form node ID
     map->id_gen += 1;
     U64 id = map->id_gen;
@@ -330,6 +407,7 @@ e2_cons_type_node_from_params(E2_ConsTypeParams *params)
     SLLQueuePush_N(content_slot->first, content_slot->last, node, content_next);
     node->id = id;
     MemoryCopyStruct(&node->params, params);
+    node->params.arch = arch;
     node->params.name = str8_copy(map->arena, node->params.name);
     if(node->params.param_types != 0)
     {
@@ -606,6 +684,44 @@ e2_type_key_reg(Arch arch, ARCH_RegCode reg_code)
   return key;
 }
 
+//- rjf: size -> int type key helper
+
+internal E2_TypeKey
+e2_uint_type_key_from_byte_size(U64 size)
+{
+  E2_TypeKey type_key = {E2_TypeKeyKind_Null};
+  switch(size)
+  {
+    default:{}break;
+    case 1:{type_key = e2_type_key_basic(E2_TypeKind_U8);}break;
+    case 2:{type_key = e2_type_key_basic(E2_TypeKind_U16);}break;
+    case 4:{type_key = e2_type_key_basic(E2_TypeKind_U32);}break;
+    case 8:{type_key = e2_type_key_basic(E2_TypeKind_U64);}break;
+    case 16:{type_key = e2_type_key_basic(E2_TypeKind_U128);}break;
+    case 32:{type_key = e2_type_key_basic(E2_TypeKind_U256);}break;
+    case 64:{type_key = e2_type_key_basic(E2_TypeKind_U512);}break;
+  }
+  return type_key;
+}
+
+internal E2_TypeKey
+e2_sint_type_key_from_byte_size(U64 size)
+{
+  E2_TypeKey type_key = {E2_TypeKeyKind_Null};
+  switch(size)
+  {
+    default:{}break;
+    case 1:{type_key = e2_type_key_basic(E2_TypeKind_S8);}break;
+    case 2:{type_key = e2_type_key_basic(E2_TypeKind_S16);}break;
+    case 4:{type_key = e2_type_key_basic(E2_TypeKind_S32);}break;
+    case 8:{type_key = e2_type_key_basic(E2_TypeKind_S64);}break;
+    case 16:{type_key = e2_type_key_basic(E2_TypeKind_S128);}break;
+    case 32:{type_key = e2_type_key_basic(E2_TypeKind_S256);}break;
+    case 64:{type_key = e2_type_key_basic(E2_TypeKind_S512);}break;
+  }
+  return type_key;
+}
+
 //- rjf: constructed type constructor
 
 internal E2_TypeKey
@@ -851,10 +967,18 @@ e2_name_from_type_key(Arena *arena, E2_TypeKey k)
     }break;
     case E2_TypeKeyKind_DbgInfo:
     {
-      E2_DbgInfo *dbgi = e2_dbgi_from_type_key(k);
-      U32 type_idx = e2_dbgi_type_idx_from_key(k);
-      RDI_TypeNode *type_node = rdi_element_from_name_idx(dbgi->rdi, TypeNodes, type_idx);
-      result = fully_qualified_str8_from_rdi_type(arena, dbgi->rdi, type_node);
+      E2_TypeKind kind = e2_type_kind_from_key(k);
+      if(E2_TypeKind_FirstBasic <= kind && kind <= E2_TypeKind_LastBasic)
+      {
+        result = e2_type_kind_basic_string_table[kind];
+      }
+      else
+      {
+        E2_DbgInfo *dbgi = e2_dbgi_from_type_key(k);
+        U32 type_idx = e2_dbgi_type_idx_from_key(k);
+        RDI_TypeNode *type_node = rdi_element_from_name_idx(dbgi->rdi, TypeNodes, type_idx);
+        result = fully_qualified_str8_from_rdi_type(arena, dbgi->rdi, type_node);
+      }
     }break;
     case E2_TypeKeyKind_Cons:
     {
@@ -901,6 +1025,7 @@ e2_string_from_type_key(Arena *arena, E2_TypeKey key)
       String8 name = e2_name_from_type_key(scratch.arena, key);
       U64 prec = top_task->prec;
       B32 did_direct = top_task->did_direct;
+      B32 need_direct = 1;
       
       //- rjf: push string for this task
       U32 next_prec = 0;
@@ -925,6 +1050,7 @@ e2_string_from_type_key(Arena *arena, E2_TypeKey key)
             str8_list_pushf(scratch.arena, &lhs, "%S ", keyword);
           }
           str8_list_push(scratch.arena, &lhs, name);
+          need_direct = 0;
         }break;
         case E2_TypeKind_Ptr:
         if(!did_direct)
@@ -967,7 +1093,6 @@ e2_string_from_type_key(Arena *arena, E2_TypeKey key)
         }
         else
         {
-          U64 count = e2_array_count_from_type_key(key);
           if(prec == 1)
           {
             str8_list_push(scratch.arena, &lhs, s("("));
@@ -989,7 +1114,7 @@ e2_string_from_type_key(Arena *arena, E2_TypeKey key)
       }
       
       //- rjf: did direct, or we don't have a direct key? -> we're done with this type, pop
-      if(did_direct || e2_type_key_match(direct, e2_type_key_zero()))
+      if(did_direct || !need_direct || e2_type_key_match(direct, e2_type_key_zero()))
       {
         Task *popped = top_task;
         SLLStackPop(top_task);
@@ -1128,6 +1253,9 @@ e2_type_deep_match(E2_TypeKey l, E2_TypeKey r)
           SLLStackPush(free_task, popped);
         }
       }
+      
+      // rjf: result <- hashes match
+      result = (l_hash == r_hash);
     }
     scratch_end(scratch);
   }
@@ -1163,7 +1291,11 @@ e2_type_key_direct(E2_TypeKey k)
       {
         direct_type_idx = type_node->bitfield.direct_type_idx;
       }
-      result = e2_type_key_dbgi(e2_type_kind_from_rdi(type_node->kind), dbgi_id, direct_type_idx);
+      RDI_TypeNode *direct_type_node = rdi_element_from_name_idx(dbgi->rdi, TypeNodes, direct_type_idx);
+      if(direct_type_idx != 0)
+      {
+        result = e2_type_key_dbgi(e2_type_kind_from_rdi(direct_type_node->kind), dbgi_id, direct_type_idx);
+      }
     }break;
     case E2_TypeKeyKind_Cons:
     {
@@ -1384,6 +1516,19 @@ e2_irnode_const_u64_or_smaller(Arena *arena, U64 u)
 }
 
 internal E2_IRNode *
+e2_irnode_const_u64(Arena *arena, U64 u)
+{
+  E2_IRNode *e = e2_irnode(arena);
+  {
+    e->mode = E2_Mode_Value;
+    e->val.u64 = u;
+    e->op = RDI_EvalOp_ConstU64;
+    e->type_key = e2_type_key_basic(E2_TypeKind_S64);
+  }
+  return e;
+}
+
+internal E2_IRNode *
 e2_irnode_const_f32(Arena *arena, F32 f32)
 {
   E2_IRNode *e = e2_irnode(arena);
@@ -1402,6 +1547,18 @@ e2_irnode_const_f64(Arena *arena, F64 f64)
   e->val.f64 = f64;
   e->op = RDI_EvalOp_ConstU64;
   e->type_key = e2_type_key_basic(E2_TypeKind_F64);
+  return e;
+}
+
+internal E2_IRNode *
+e2_irnode_const_string(Arena *arena, String8 string)
+{
+  E2_IRNode *e = e2_irnode(arena);
+  e->mode = E2_Mode_Value;
+  e->op = RDI_EvalOp_ConstString;
+  e->type_key = e2_type_key_cons_array(e2_type_key_basic(E2_TypeKind_U8), string.size);
+  e->string = string;
+  e->val.u64 = string.size;
   return e;
 }
 
@@ -1512,12 +1669,13 @@ e2_irnode_convert_if_possible(Arena *arena, E2_IRNode *expr, E2_TypeKey dst_type
   {
     // rjf: unpack src / dst types
     E2_TypeKey src_type_key = expr->type_key;
+    E2_TypeKey dst_type_key__undecorated = e2_type_key_undecorate(dst_type_key);
     E2_TypeKind src_type_kind = e2_type_kind_from_key(src_type_key);
-    E2_TypeKind dst_type_kind = e2_type_kind_from_key(dst_type_key);
+    E2_TypeKind dst_type_kind = e2_type_kind_from_key(dst_type_key__undecorated);
     RDI_EvalTypeGroup src_type_group = e2_type_group_from_kind(src_type_kind);
     RDI_EvalTypeGroup dst_type_group = e2_type_group_from_kind(dst_type_kind);
     U64 src_byte_size = e2_byte_size_from_type_key(src_type_key);
-    U64 dst_byte_size = e2_byte_size_from_type_key(dst_type_key);
+    U64 dst_byte_size = e2_byte_size_from_type_key(dst_type_key__undecorated);
     
     // rjf: convert from src -> dst
     RDI_EvalConversionKind conversion_kind = rdi_eval_conversion_kind_from_typegroups(src_type_group, dst_type_group);
@@ -1553,6 +1711,60 @@ e2_irnode_type(Arena *arena, E2_TypeKey type_key)
   expr->type_key = type_key;
   expr->mode = E2_Mode_Type;
   return expr;
+}
+
+internal E2_IRNode *
+e2_irnode_set_u64(Arena *arena, String8 set_name, U64 value)
+{
+  E2_IRNode *expr = e2_irnode(arena);
+  expr->type_key = e2_type_key_cons(E2_TypeKind_Set, .name = set_name);
+  expr->mode     = E2_Mode_Value;
+  expr->op       = RDI_EvalOp_ConstU64;
+  expr->val.u64  = value;
+  return expr;
+}
+
+internal E2_IRNode *
+e2_irnode_set_u128(Arena *arena, String8 set_name, U128 value)
+{
+  E2_IRNode *expr = e2_irnode(arena);
+  expr->type_key = e2_type_key_cons(E2_TypeKind_Set, .name = set_name);
+  expr->mode     = E2_Mode_Value;
+  expr->op       = RDI_EvalOp_ConstU128;
+  expr->val.u128 = value;
+  return expr;
+}
+
+internal E2_IRNode *
+e2_irnode_set_u256(Arena *arena, String8 set_name, U256 value)
+{
+  E2_IRNode *expr = e2_irnode(arena);
+  expr->type_key = e2_type_key_cons(E2_TypeKind_Set, .name = set_name);
+  expr->mode     = E2_Mode_Value;
+  expr->op       = RDI_EvalOp_ConstU256;
+  expr->val.u256 = value;
+  return expr;
+}
+
+internal E2_IRNode *
+e2_irnode_set_string(Arena *arena, String8 set_name, String8 value)
+{
+  E2_IRNode *expr = e2_irnode(arena);
+  expr->type_key = e2_type_key_cons(E2_TypeKind_Set, .name = set_name);
+  expr->mode     = E2_Mode_Value;
+  expr->op       = RDI_EvalOp_ConstString;
+  expr->val.u64 = value.size;
+  expr->string = str8_copy(arena, value);
+  return expr;
+}
+
+internal E2_IRNode *
+e2_irnode_set_space_id(Arena *arena, E2_SpaceID id)
+{
+  E2_IRNode *irtree = e2_irnode(arena);
+  irtree->op = E2_EvalOp_SetSpaceID;
+  irtree->val.u64 = id;
+  return irtree;
 }
 
 internal void
@@ -1827,11 +2039,10 @@ e2_parse_from_string(Arena *arena, E2_ParseState *state, B32 identifier_is_type,
   for(B32 done = 0; !done;)
   {
     U64 start_off = off;
-    E2_ParseTask *start_task = state->top_task;
     S64 max_precedence = state->top_task->max_precedence;
     B32 type_ancestors = state->top_task->do_type_ancestors;
-    B32 need_new_expr = (expr == &e2_expr_nil && !type_ancestors && !state->caller_info_completes_task);
-    E2_Token token = {0};
+    B32 need_new_expr = (expr == &e2_expr_nil && !type_ancestors);
+    E2_Token token = {E2_TokenKind_Null};
     
     //- rjf: skip leading whitespace / comments
     for(;;)
@@ -1866,6 +2077,7 @@ e2_parse_from_string(Arena *arena, E2_ParseState *state, B32 identifier_is_type,
       task->expected_closer = s(")");
       task->child_count_target = 1;
       task->max_precedence = max_S64;
+      task->macro_arg_names = state->top_task->macro_arg_names;
       SLLStackPush(state->top_task, task);
     }
     
@@ -1915,6 +2127,7 @@ e2_parse_from_string(Arena *arena, E2_ParseState *state, B32 identifier_is_type,
         task->expr_kind          = expr_kind;
         task->max_precedence     = precedence;
         task->expected_closer    = closer;
+        task->macro_arg_names = state->top_task->macro_arg_names;
         SLLStackPush(state->top_task, task);
       }
       
@@ -1951,6 +2164,7 @@ e2_parse_from_string(Arena *arena, E2_ParseState *state, B32 identifier_is_type,
               qualifier_range = union_1u64(qualifier_range, ext_identifier_token.range);
             }
             String8 qualifier = str8_substr(string, qualifier_range);
+            qualifier = e2_raw_identifier_from_tick_escaped(arena, qualifier);
             str8_list_push(arena, &qualifiers, qualifier);
             if(!e2_try_token(lang, string, E2_TokenKind_Identifier, s(""), &next_off_maybe, &last_identifier_token))
             {
@@ -1961,6 +2175,7 @@ e2_parse_from_string(Arena *arena, E2_ParseState *state, B32 identifier_is_type,
           else
           {
             identifier = str8_substr(string, last_identifier_token.range);
+            identifier = e2_raw_identifier_from_tick_escaped(arena, identifier);
             break;
           }
         }
@@ -1985,6 +2200,7 @@ e2_parse_from_string(Arena *arena, E2_ParseState *state, B32 identifier_is_type,
         task->expr_kind = E2_ExprKind_Define;
         task->max_precedence = max_S64;
         task->identifier = identifier;
+        task->macro_arg_names = state->top_task->macro_arg_names;
         SLLStackPush(state->top_task, task);
       }
       
@@ -2030,6 +2246,7 @@ e2_parse_from_string(Arena *arena, E2_ParseState *state, B32 identifier_is_type,
             task->expr_kind = E2_ExprKind_Macro;
             task->max_precedence = max_S64;
             task->identifier = identifier;
+            task->macro_arg_names = state->top_task->macro_arg_names;
             SLLStackPush(state->top_task, task);
             
             // rjf: gather argument names
@@ -2095,12 +2312,13 @@ e2_parse_from_string(Arena *arena, E2_ParseState *state, B32 identifier_is_type,
           task->child_count_target = e2_expr_kind_target_operand_count_table[expr_kind];
           task->expr_kind = expr_kind;
           task->max_precedence = precedence;
+          task->macro_arg_names = state->top_task->macro_arg_names;
           SLLStackPush(state->top_task, task);
         }
       }
       
       // rjf: try to resolve it as a macro argument
-      if(qualifiers.node_count == 0 && !identifier_mapped && state->top_task->expr_kind == E2_ExprKind_Macro)
+      if(qualifiers.node_count == 0 && !identifier_mapped && state->top_task->macro_arg_names.node_count != 0)
       {
         U64 macro_arg_num = 0;
         {
@@ -2173,44 +2391,49 @@ e2_parse_from_string(Arena *arena, E2_ParseState *state, B32 identifier_is_type,
     }
     
     //- rjf: parse left-hand-side type operators
-    if(!state->caller_info_completes_task && (expr != &e2_expr_nil || state->top_task->do_type_ancestors))
+    if(expr != &e2_expr_nil || state->top_task->do_type_ancestors)
     {
-      U64 trailing_symbol_off = off;
-      if(e2_try_token(lang, string, E2_TokenKind_Symbol, s(""), &trailing_symbol_off, &token))
+      for(B32 type_ops_done = 0; !type_ops_done;)
       {
-        B32 parent_looking_for_type = (state->top_task->expr_kind != E2_ExprKind_Null &&
-                                       state->top_task->child_count == 0 &&
-                                       e2_expr_kind_is_first_operand_type_maybe_table[state->top_task->expr_kind]);
-        B32 is_expr_type = (e2_expr_kind_is_type_expr_table[expr->kind] || parent_looking_for_type);
-        if(is_expr_type || state->top_task->do_type_ancestors)
+        type_ops_done = 1;
+        U64 trailing_symbol_off = off;
+        if(e2_try_token(lang, string, E2_TokenKind_Symbol, s(""), &trailing_symbol_off, &token))
         {
-          // rjf: token string -> operator kind
-          E2_ExprKind expr_kind = E2_ExprKind_Null;
+          B32 parent_looking_for_type = (state->top_task->expr_kind != E2_ExprKind_Null &&
+                                         state->top_task->child_count == 0 &&
+                                         e2_expr_kind_is_first_operand_type_maybe_table[state->top_task->expr_kind]);
+          B32 is_expr_type = (e2_expr_kind_is_type_expr_table[expr->kind] || parent_looking_for_type);
+          if(is_expr_type || state->top_task->do_type_ancestors)
           {
-            String8 token_string = str8_substr(string, token.range);
-            for EachIndex(idx, lang_info->expr_kind_parse_infos_count)
+            // rjf: token string -> operator kind
+            E2_ExprKind expr_kind = E2_ExprKind_Null;
             {
-              E2_ExprKindParseInfo *op_info = &lang_info->expr_kind_parse_infos[idx];
-              if(e2_expr_kind_is_type_expr_table[op_info->expr_kind] &&
-                 op_info->sep.size == 0 &&
-                 str8_match(op_info->post, token_string, 0))
+              String8 token_string = str8_substr(string, token.range);
+              for EachIndex(idx, lang_info->expr_kind_parse_infos_count)
               {
-                expr_kind = op_info->expr_kind;
-                break;
+                E2_ExprKindParseInfo *op_info = &lang_info->expr_kind_parse_infos[idx];
+                if(e2_expr_kind_is_type_expr_table[op_info->expr_kind] &&
+                   op_info->sep.size == 0 &&
+                   str8_match(op_info->post, token_string, 0))
+                {
+                  expr_kind = op_info->expr_kind;
+                  break;
+                }
               }
             }
-          }
-          
-          // rjf: got an expression kind -> build new operator node
-          if(expr_kind != E2_ExprKind_Null)
-          {
-            E2_Expr *op_expr = e2_expr(arena, expr_kind);
-            if(expr != &e2_expr_nil)
+            
+            // rjf: got an expression kind -> build new operator node
+            if(expr_kind != E2_ExprKind_Null)
             {
-              e2_expr_push_child(arena, op_expr, expr);
+              E2_Expr *op_expr = e2_expr(arena, expr_kind);
+              if(expr != &e2_expr_nil)
+              {
+                e2_expr_push_child(arena, op_expr, expr);
+              }
+              expr = op_expr;
+              off = trailing_symbol_off;
+              type_ops_done = 0;
             }
-            expr = op_expr;
-            off = trailing_symbol_off;
           }
         }
       }
@@ -2219,7 +2442,7 @@ e2_parse_from_string(Arena *arena, E2_ParseState *state, B32 identifier_is_type,
     //- rjf: if we're parsing a type, and we see a C-style type info recursion (to
     // express ancestors of the current type), then we need to generate a task to
     // descend and parse the ancestor type
-    if(!state->caller_info_completes_task && expr != &e2_expr_nil && (state->top_task->next_type_ancestor == 0 || state->top_task->next_type_ancestor == &e2_expr_nil))
+    if(expr != &e2_expr_nil && (state->top_task->next_type_ancestor == 0 || state->top_task->next_type_ancestor == &e2_expr_nil))
     {
       B32 parent_looking_for_type = (state->top_task->expr_kind != E2_ExprKind_Null &&
                                      state->top_task->child_count == 0 &&
@@ -2243,13 +2466,14 @@ e2_parse_from_string(Arena *arena, E2_ParseState *state, B32 identifier_is_type,
         task->max_precedence = max_S64;
         task->do_type_ancestors = 1;
         task->type_lhs = expr;
+        task->macro_arg_names = state->top_task->macro_arg_names;
         SLLStackPush(state->top_task, task);
         expr = &e2_expr_nil;
       }
     }
     
     //- rjf: extend parsed expression tree with trailing operators
-    if(!state->caller_info_completes_task && expr != &e2_expr_nil)
+    if(expr != &e2_expr_nil)
     {
       U64 trailing_symbol_off = off;
       if(e2_try_token(lang, string, E2_TokenKind_Symbol, s(""), &trailing_symbol_off, &token) ||
@@ -2288,6 +2512,12 @@ e2_parse_from_string(Arena *arena, E2_ParseState *state, B32 identifier_is_type,
           }
         }
         
+        // rjf: explicit syntactic closer -> precedence is unlimited
+        if(closer.size != 0)
+        {
+          precedence = max_S64;
+        }
+        
         // rjf: get trailing identifier
         String8 trailing_identifier_string = {0};
         if(trailing_identifier)
@@ -2321,14 +2551,29 @@ e2_parse_from_string(Arena *arena, E2_ParseState *state, B32 identifier_is_type,
           task->expected_closer = closer;
           task->splitter_is_required = splitter_is_required;
           task->identifier = trailing_identifier_string;
+          task->macro_arg_names = state->top_task->macro_arg_names;
           SLLStackPush(state->top_task, task);
           off = trailing_symbol_off;
         }
       }
     }
     
+    //- rjf: consume expected closers - can terminate a child list early
+    B32 closer_found = 1;
+    if(state->top_task->expected_closer.size != 0)
+    {
+      closer_found = e2_try_token(lang, string, E2_TokenKind_Symbol, state->top_task->expected_closer, &off, 0);
+    }
+    
+    //- rjf: report missing closers
+    if(state->top_task->child_count >= state->top_task->child_count_target && state->top_task->expected_closer.size != 0 && !closer_found)
+    {
+      e2_msgf(arena, &parse.msgs, r1u64(off, off), "Expected `%S`.", state->top_task->expected_closer);
+    }
+    
     //- rjf: attach formed expressions to parent task; pop task if done.
-    if(state->caller_info_completes_task || expr != &e2_expr_nil)
+    E2_ParseTask *start_task = state->top_task;
+    if(expr != &e2_expr_nil)
     {
       //- rjf: if this task has a type ancestor: our finished expression is
       // actually a descendant of that. we want to push our finished expression
@@ -2343,7 +2588,6 @@ e2_parse_from_string(Arena *arena, E2_ParseState *state, B32 identifier_is_type,
       }
       
       //- rjf: gather finished expression to current task; increase task child count
-      if(!state->caller_info_completes_task)
       {
         E2_ExprNode *n = push_array(arena, E2_ExprNode, 1);
         if(state->top_task->reverse_children)
@@ -2359,22 +2603,19 @@ e2_parse_from_string(Arena *arena, E2_ParseState *state, B32 identifier_is_type,
       }
       
       //- rjf: consume expected splitters
-      if(!state->caller_info_completes_task &&
-         state->top_task->child_count >= state->top_task->splitter_min_child_count &&
+      B32 splitter_found = 0;
+      if(state->top_task->child_count >= state->top_task->splitter_min_child_count &&
          state->top_task->expected_splitter.size != 0 &&
          state->top_task->child_count < state->top_task->child_count_target)
       {
-        if(!e2_try_token(lang, string, E2_TokenKind_Symbol, state->top_task->expected_splitter, &off, 0) && state->top_task->splitter_is_required)
+        if(e2_try_token(lang, string, E2_TokenKind_Symbol, state->top_task->expected_splitter, &off, 0))
+        {
+          splitter_found = 1;
+        }
+        else if(state->top_task->splitter_is_required)
         {
           e2_msgf(arena, &parse.msgs, r1u64(off, off), "Expected `%S`.", state->top_task->expected_splitter);
         }
-      }
-      
-      //- rjf: consume expected closers - can terminate a child list early
-      B32 closer_found = 0;
-      if(!state->caller_info_completes_task && state->top_task->expected_closer.size != 0)
-      {
-        closer_found = e2_try_token(lang, string, E2_TokenKind_Symbol, state->top_task->expected_closer, &off, 0);
       }
       
       //- rjf: determine if the task above a parenthesized sub-expression is expecting a type
@@ -2390,32 +2631,72 @@ e2_parse_from_string(Arena *arena, E2_ParseState *state, B32 identifier_is_type,
       
       //- rjf: determine if first child of a parenthesized sub-expression is a type
       B32 parenthesized_child_is_type = 0;
-      if(!state->top_task->do_type_ancestors && !parent_looking_for_type && closer_found && state->top_task->child_count == 1)
+      if(!state->top_task->do_type_ancestors && !parent_looking_for_type && state->top_task->child_count == 1 &&
+         str8_match(state->top_task->expected_closer, s(")"), 0) &&
+         closer_found)
       {
         E2_Expr *expr = state->top_task->first_child->v;
-        parenthesized_child_is_type = 1;
-        for(E2_Expr *e = expr, *next_e; e != &e2_expr_nil && parenthesized_child_is_type; e = next_e)
+        parenthesized_child_is_type = e2_expr_kind_is_type_expr_table[expr->kind];
+      }
+      
+      //- rjf: maybe a cast? -> decide if subsequent tokens form a cast operand
+      B32 subsequent_tokens_form_cast_operand = 0;
+      if(parenthesized_child_is_type)
+      {
+        // rjf: skip whitespace / comments
+        U64 check_delimiter_off = off;
+        for(;;)
         {
-          next_e = &e2_expr_nil;
-          if(e->kind != E2_ExprKind_TypeIdentifier &&
-             e->kind != E2_ExprKind_Ptr)
+          E2_Token next_token = {0};
+          U64 next_off = check_delimiter_off + e2_read_token(lang, string, check_delimiter_off, &next_token);
+          if(next_token.kind == E2_TokenKind_Whitespace ||
+             next_token.kind == E2_TokenKind_Comment)
           {
-            parenthesized_child_is_type = 0;
+            check_delimiter_off = next_off;
           }
-          if(parenthesized_child_is_type && e->child_count == 1)
+          else
           {
-            next_e = e->first_child->v;
+            break;
           }
-          else if(e->child_count > 1)
+        }
+        
+        // rjf: separators, end-of-expressions all mean this cannot be a cast
+        if(!e2_try_token(lang, string, E2_TokenKind_Symbol, s(")"), &check_delimiter_off, 0) &&
+           !e2_try_token(lang, string, E2_TokenKind_Symbol, s("]"), &check_delimiter_off, 0) &&
+           !e2_try_token(lang, string, E2_TokenKind_Symbol, s("}"), &check_delimiter_off, 0) &&
+           !e2_try_token(lang, string, E2_TokenKind_Symbol, s(";"), &check_delimiter_off, 0) &&
+           check_delimiter_off < string.size)
+        {
+          E2_Token next_token = {E2_TokenKind_Null};
+          U64 try_off = check_delimiter_off;
+          if(e2_try_token(lang, string, E2_TokenKind_Symbol, s("("), &try_off, 0) ||
+             e2_try_token(lang, string, E2_TokenKind_Identifier, s(""), &try_off, 0) ||
+             e2_try_token(lang, string, E2_TokenKind_Numeric, s(""), &try_off, 0) ||
+             e2_try_token(lang, string, E2_TokenKind_StringLiteral, s(""), &try_off, 0) ||
+             e2_try_token(lang, string, E2_TokenKind_CharLiteral, s(""), &try_off, 0))
           {
-            parenthesized_child_is_type = 0;
+            subsequent_tokens_form_cast_operand = 1;
+          }
+          else if(e2_try_token(lang, string, E2_TokenKind_Symbol, s(""), &try_off, &next_token))
+          {
+            String8 next_token_string = str8_substr(string, next_token.range);
+            for EachIndex(idx, lang_info->expr_kind_parse_infos_count)
+            {
+              E2_ExprKindParseInfo *expr_kind_info = &lang_info->expr_kind_parse_infos[idx];
+              if(expr_kind_info->parse_kind == E2_ExprParseKind_Prefix && str8_match(next_token_string, expr_kind_info->pre, 0))
+              {
+                subsequent_tokens_form_cast_operand = 1;
+                break;
+              }
+            }
           }
         }
       }
       
       //- rjf: closer found, completed child count == 1 & completed child is a
-      // type evaluation - then this is cast. push a task to fill the operand
-      B32 is_cast = parenthesized_child_is_type;
+      // type evaluation, *and* if the next token cannot form a chaining expression,
+      // then this is cast. push a task to fill the operand
+      B32 is_cast = (subsequent_tokens_form_cast_operand && lang_info->type_prefix_casts);
       if(!parent_looking_for_type && is_cast)
       {
         // rjf: pop the sub-task for the type expression
@@ -2442,7 +2723,8 @@ e2_parse_from_string(Arena *arena, E2_ParseState *state, B32 identifier_is_type,
           task->child_count = 1;
           task->child_count_target = e2_expr_kind_target_operand_count_table[E2_ExprKind_Cast];
           task->expr_kind = E2_ExprKind_Cast;
-          task->max_precedence = 1;
+          task->max_precedence = 2;
+          task->macro_arg_names = state->top_task->macro_arg_names;
           SLLStackPush(state->top_task, task);
           expr = &e2_expr_nil;
           E2_ExprNode *child_n = push_array(arena, E2_ExprNode, 1);
@@ -2451,12 +2733,13 @@ e2_parse_from_string(Arena *arena, E2_ParseState *state, B32 identifier_is_type,
         }
       }
       
-      //- rjf: caller-provided info completes a task, *or* closer found,
+      //- rjf: caller-provided info completes a task, *or* explicit closer found,
       // *or* task child count hits limit -> complete this subtree
-      else if(state->caller_info_completes_task || closer_found || state->top_task->child_count >= state->top_task->child_count_target)
+      else if(state->top_task->child_count >= state->top_task->child_count_target || // NOTE(rjf): task expected N children, got N
+              (closer_found && state->top_task->expected_closer.size != 0) || // NOTE(rjf): task expected closer, got closer
+              (off >= string.size) // NOTE(rjf): task still could take children but we are done parsing
+              )
       {
-        B32 completed_with_caller_info = state->caller_info_completes_task;
-        state->caller_info_completes_task = 0;
         E2_ParseTask *completed_task = state->top_task;
         
         //- rjf: produced finished expression tree, given all children
@@ -2475,12 +2758,6 @@ e2_parse_from_string(Arena *arena, E2_ParseState *state, B32 identifier_is_type,
             finished_root->src_range = completed_task->src_range;
             finished_root->string = completed_task->identifier;
           }
-        }
-        
-        //- rjf: report missing closers
-        if(!completed_with_caller_info && completed_task->expected_closer.size != 0 && !closer_found)
-        {
-          e2_msgf(arena, &parse.msgs, r1u64(off, off), "Expected `%S`.", completed_task->expected_closer);
         }
         
         //- rjf: if this task parsed type ancestors:
@@ -2515,14 +2792,14 @@ e2_parse_from_string(Arena *arena, E2_ParseState *state, B32 identifier_is_type,
       // if we have an active op kind, reset expression, because we need to parse another.
       // if we don't, we need to look for extensions of our current expression instead.
       //
-      else if(state->top_task->expr_kind != E2_ExprKind_Null)
+      else if(state->top_task->expr_kind != E2_ExprKind_Null || splitter_found)
       {
         expr = &e2_expr_nil;
       }
     }
     
     //- rjf: we're done if we couldn't make any more progress.
-    if(start_task == state->top_task && (off >= string.size || (off == start_off && !e2_parse_status_is_caller_request(parse.status))))
+    if(state->top_task == 0 || (start_task == state->top_task && (off >= string.size || (off == start_off && !e2_parse_status_is_caller_request(parse.status)))))
     {
       done = 1;
       if(expr != &e2_expr_nil)
@@ -2544,7 +2821,7 @@ e2_parse_from_string(Arena *arena, E2_ParseState *state, B32 identifier_is_type,
     {
       if(parse.status == E2_ParseStatus_CheckIdentifierIsType)
       {
-        e2_msgf(arena, &parse.msgs, r1u64(state->string_off, state->string_off + parse.identifier.size), "`%S` couldn't be resolved.", parse.identifier);
+        e2_msgf(arena, &parse.msgs, r1u64(state->string_off, state->string_off + parse.identifier.size), "`%S` couldn't be found.", parse.identifier);
       }
       parse.status = E2_ParseStatus_Error;
     }
@@ -2638,6 +2915,7 @@ e2_compile_from_expr(Arena *arena, E2_CompileState *state, E2_IRNode *resolve_re
       
       //- rjf: try to push a task for the next child, if we have one
       B32 new_child_task = 0;
+      if(e->kind != E2_ExprKind_Macro)
       {
         E2_ExprNode *next_child_node = 0;
         if(task->last_compiled_child_node != 0)
@@ -3014,12 +3292,13 @@ e2_compile_from_expr(Arena *arena, E2_CompileState *state, E2_IRNode *resolve_re
             {
               E2_IRNode *cast_type_ir = lhs;
               E2_TypeKey cast_type_key = cast_type_ir->type_key;
-              if(e2_type_key_match(e2_type_key_zero(), cast_type_key))
-              {
-                e2_msgf(arena, &compile.msgs, e->src_range, "Cannot cast to this type.");
-              }
               E2_IRNode *castee_ir = rhs;
               finished_root = e2_irnode_convert_if_possible(arena, castee_ir, cast_type_key);
+              if(e2_type_key_match(e2_type_key_zero(), cast_type_key) || (finished_root == castee_ir && !e2_type_key_match(finished_root->type_key, cast_type_key)))
+              {
+                finished_root = &e2_irnode_nil;
+                e2_msgf(arena, &compile.msgs, e->src_range, "Cannot cast to this type.");
+              }
             }break;
             
             //- rjf: dereferences
@@ -3283,7 +3562,7 @@ e2_compile_from_expr(Arena *arena, E2_CompileState *state, E2_IRNode *resolve_re
                     offset_ir = e2_irnode_binary_op(arena, e2_type_key_basic(E2_TypeKind_U64), RDI_EvalOp_Mul, index_ir, size_ir);
                   }
                   E2_IRNode *addr_value_ir = e2_irnode_binary_op(arena, e2_type_key_basic(E2_TypeKind_U64), RDI_EvalOp_Add, base_addr_ir, offset_ir);
-                  addr_value_ir->mode = E2_Mode_Address;
+                  addr_value_ir->mode = E2_Mode_Value;
                   addr_value_ir->type_key = ptr_ir->type_key;
                   finished_root = addr_value_ir;
                 }break;
@@ -3355,6 +3634,12 @@ e2_compile_from_expr(Arena *arena, E2_CompileState *state, E2_IRNode *resolve_re
                 compile.irtree = lhs;
                 compile.identifier = e->string;
               }
+            }break;
+            
+            //- rjf: macros
+            case E2_ExprKind_Macro:
+            {
+              finished_root = &e2_irnode_nil;
             }break;
             
             //- rjf: conditionals
@@ -3469,6 +3754,16 @@ e2_compile_from_expr(Arena *arena, E2_CompileState *state, E2_IRNode *resolve_re
         }
       }
       
+      //- rjf: if this finished node has no op, no type, but has children with types,
+      // e.g. multiple-return-values, then pick the rightmost one (it will be popped
+      // from the stack first)
+      if(finished_root->op == 0 && e2_type_key_match(finished_root->type_key, e2_type_key_zero()) &&
+         finished_root->last_child != 0)
+      {
+        finished_root->type_key = finished_root->last_child->v->type_key;
+        finished_root->mode = finished_root->last_child->v->mode;
+      }
+      
       //- rjf: if this task is done, pop - if there is a parent, push this task's
       // IR tree as a child - otherwise this is our final compilation result
       if(!done && !new_child_task)
@@ -3501,13 +3796,22 @@ e2_compile_from_expr(Arena *arena, E2_CompileState *state, E2_IRNode *resolve_re
           default:{}break;
           case E2_CompileStatus_MissedIdentifierResolution:
           {
-            e2_msgf(arena, &compile.msgs, state->top_task->expr->src_range, "`%S` couldn't be resolved.", compile.identifier);
+            e2_msgf(arena, &compile.msgs, state->top_task->expr->src_range, "`%S` couldn't be found.", compile.identifier);
           }break;
           case E2_CompileStatus_MemberAccess:
           {
             e2_msgf(arena, &compile.msgs, state->top_task->expr->src_range, "Couldn't find member named `%S`.", compile.member_name);
           }break;
+          case E2_CompileStatus_IndexAccess:
+          {
+            e2_msgf(arena, &compile.msgs, state->top_task->expr->src_range, "Couldn't index into this type.");
+          }break;
+          case E2_CompileStatus_Call:
+          {
+            e2_msgf(arena, &compile.msgs, state->top_task->expr->src_range, "Couldn't call this type.");
+          }break;
         }
+        compile.irtree = &e2_irnode_nil;
         compile.status = E2_CompileStatus_Error;
       }
       state->caller_request_count += 1;
@@ -3589,11 +3893,8 @@ e2_bytecode_from_irnode(Arena *arena, E2_IRNode *irnode)
           else switch(ir->op)
           {
             default:{}break;
-            case E2_EvalOp_SetCtxID:
-            case E2_EvalOp_LeafBytecode:
-            {
-              ctrlbits = RDI_EVAL_CTRLBITS(8, 0, 0);
-            }break;
+            case E2_EvalOp_SetSpaceID:   {ctrlbits = RDI_EVAL_CTRLBITS(8, 0, 0);}break;
+            case E2_EvalOp_LeafBytecode: {ctrlbits = RDI_EVAL_CTRLBITS(8, 0, 0);}break;
           }
           U64 decode_byte_count = RDI_DECODEN_FROM_CTRLBITS(ctrlbits);
           U64 op_size = 1 + decode_byte_count;
@@ -3648,7 +3949,7 @@ e2_interp_from_bytecode(Arena *arena, E2_InterpState *state, E2_SpaceMap *space_
         {
           ctrlbits = rdi_eval_op_ctrlbits_table[op];
         }break;
-        case E2_EvalOp_SetCtxID:{ctrlbits = RDI_EVAL_CTRLBITS(8, 0, 0);}break;
+        case E2_EvalOp_SetSpaceID:{ctrlbits = RDI_EVAL_CTRLBITS(8, 0, 0);}break;
       }
       
       //- rjf: ctrlbits -> push/pop/decode count
@@ -3671,7 +3972,7 @@ e2_interp_from_bytecode(Arena *arena, E2_InterpState *state, E2_SpaceMap *space_
         E2_InterpStackValNode *node = state->top_val;
         for(U64 pop_idx = 0; node != 0 && pop_idx < pop_count; pop_idx += 1, node = node->next)
         {
-          popped_vals[pop_idx] = node->val;
+          popped_vals[pop_idx] = node->space_val.val;
         }
       }
       
@@ -3686,10 +3987,11 @@ e2_interp_from_bytecode(Arena *arena, E2_InterpState *state, E2_SpaceMap *space_
           interp.status = E2_InterpStatus_UnsupportedOp;
         }break;
         
-        case E2_EvalOp_SetCtxID:
+        case E2_EvalOp_SetSpaceID:
         {
-          interp.status = E2_InterpStatus_NewCtxID;
-          interp.ctx_id = decode_val.u64;
+          interp.status = E2_InterpStatus_NewSpaceID;
+          interp.space_id = decode_val.u64;
+          done = 1;
         }break;
         
         case RDI_EvalOp_Stop:
@@ -3724,6 +4026,7 @@ e2_interp_from_bytecode(Arena *arena, E2_InterpState *state, E2_SpaceMap *space_
             good = 0;
             interp.status = E2_InterpStatus_MissedSpaceRead;
             interp.missed_read_space_addr_range = space_addr_range;
+            interp.space_id = state->selected_ctx.space_id;
           }
         }break;
         case RDI_EvalOp_RegRead:
@@ -3746,6 +4049,7 @@ e2_interp_from_bytecode(Arena *arena, E2_InterpState *state, E2_SpaceMap *space_
               good = 0;
               interp.status = E2_InterpStatus_MissedSpaceRead;
               interp.missed_read_space_addr_range = space_addr_range;
+              interp.space_id = state->selected_ctx.reg_space_id;
             }
           }
           else
@@ -3788,6 +4092,8 @@ e2_interp_from_bytecode(Arena *arena, E2_InterpState *state, E2_SpaceMap *space_
         case RDI_EvalOp_ConstU32:
         case RDI_EvalOp_ConstU64:
         case RDI_EvalOp_ConstU128:
+        case RDI_EvalOp_ConstU256:
+        case RDI_EvalOp_ConstU512:
         {
           push_vals[0] = decode_val;
         }break;
@@ -3797,7 +4103,7 @@ e2_interp_from_bytecode(Arena *arena, E2_InterpState *state, E2_SpaceMap *space_
           U64 string_size = decode_val.u64;
           String8 string = str8_substr(bytecode, r1u64(off, off+string_size));
           off += string_size;
-          push_vals[0].string = string;
+          push_vals[0].string = str8_copy(arena, string);
         }break;
         
         case RDI_EvalOp_Abs:
@@ -3991,7 +4297,7 @@ BinOp(U, u64, u64, symbol);
             if(idx == target_idx)
             {
               found = 1;
-              push_vals[0] = n->val;
+              push_vals[0] = n->space_val.val;
               break;
             }
           }
@@ -4100,6 +4406,7 @@ BinOp(U, u64, u64, symbol);
         {
           SLLStackPop(state->top_val);
           SLLStackPush(state->free_val, popped);
+          state->stack_val_count -= 1;
         }
         else
         {
@@ -4119,8 +4426,10 @@ BinOp(U, u64, u64, symbol);
         {
           node = push_array(arena, E2_InterpStackValNode, 1);
         }
-        node->val = push_vals[push_idx];
+        node->space_val.space_id = state->selected_ctx.space_id;
+        node->space_val.val = push_vals[push_idx];
         SLLStackPush(state->top_val, node);
+        state->stack_val_count += 1;
       }
       
       //- rjf: if opcode successful -> commit new bytecode offset
@@ -4155,7 +4464,10 @@ BinOp(U, u64, u64, symbol);
         }
         interp.status = E2_InterpStatus_Error;
       }
-      state->caller_request_count += 1;
+      if(interp.status != E2_InterpStatus_NewSpaceID)
+      {
+        state->caller_request_count += 1;
+      }
       state->last_caller_request_bytecode_off = state->bytecode_off;
     }
     
@@ -4163,11 +4475,471 @@ BinOp(U, u64, u64, symbol);
     if(off == off_opl && good)
     {
       interp.status = E2_InterpStatus_Good;
-      if(state->top_val != 0)
+      interp.result.count = Max(1, state->stack_val_count);
+      interp.result.v = push_array(arena, E2_SpaceVal, interp.result.count);
       {
-        interp.val = state->top_val->val;
+        U64 idx = 0;
+        for EachNode(n, E2_InterpStackValNode, state->top_val)
+        {
+          interp.result.v[idx] = n->space_val;
+          idx += 1;
+        }
       }
+    }
+    
+    //- rjf: if we're terminal, and we have no space values, always return a nil
+    if(e2_interp_status_is_terminal(interp.status) && interp.result.count == 0)
+    {
+      interp.result.count = 1;
+      interp.result.v = &e2_space_val_nil;
     }
   }
   return interp;
+}
+
+////////////////////////////////
+//~ rjf: Type / Value -> String
+
+internal String8
+e2_string_from_ascii_value(Arena *arena, U8 val)
+{
+  String8 result = {0};
+  switch(val)
+  {
+    case 0x00:{result = s("\\0");}break;
+    case 0x07:{result = s("\\a");}break;
+    case 0x08:{result = s("\\b");}break;
+    case 0x0c:{result = s("\\f");}break;
+    case 0x0a:{result = s("\\n");}break;
+    case 0x0d:{result = s("\\r");}break;
+    case 0x09:{result = s("\\t");}break;
+    case 0x0b:{result = s("\\v");}break;
+    case 0x3f:{result = s("\\?");}break;
+    case '"': {result = s("\\\"");}break;
+    case '\'':{result = s("\\'");}break;
+    case '\\':{result = s("\\\\");}break;
+    default:
+    if(32 <= val && val < 255)
+    {
+      result = str8f(arena, "%c", val);
+    }break;
+  }
+  return result;
+}
+
+internal String8
+e2_string_from_hresult_facility_code(U32 code)
+{
+  String8 result = {0};
+  switch(code)
+  {
+    default:{}break;
+    case 0x1:{result = s("RPC");}break;
+    case 0x2:{result = s("DISPATCH");}break;
+    case 0x3:{result = s("STORAGE");}break;
+    case 0x4:{result = s("ITF");}break;
+    case 0x7:{result = s("WIN32");}break;
+    case 0x8:{result = s("WINDOWS");}break;
+    case 0x9:{result = s("SECURITY|SSPI");}break;
+    case 0xA:{result = s("CONTROL");}break;
+    case 0xB:{result = s("CERT");}break;
+    case 0xC:{result = s("INTERNET");}break;
+    case 0xD:{result = s("MEDIASERVER");}break;
+    case 0xE:{result = s("MSMQ");}break;
+    case 0xF:{result = s("SETUPAPI");}break;
+    case 0x10:{result = s("SCARD");}break;
+    case 0x11:{result = s("COMPLUS");}break;
+    case 0x12:{result = s("AAF");}break;
+    case 0x13:{result = s("URT");}break;
+    case 0x14:{result = s("ACS");}break;
+    case 0x15:{result = s("DPLAY");}break;
+    case 0x16:{result = s("UMI");}break;
+    case 0x17:{result = s("SXS");}break;
+    case 0x18:{result = s("WINDOWS_CE");}break;
+    case 0x19:{result = s("HTTP");}break;
+    case 0x1A:{result = s("USERMODE_COMMONLOG");}break;
+    case 0x1B:{result = s("WER");}break;
+    case 0x1F:{result = s("USERMODE_FILTER_MANAGER");}break;
+    case 0x20:{result = s("BACKGROUNDCOPY");}break;
+    case 0x21:{result = s("CONFIGURATION|WIA");}break;
+    case 0x22:{result = s("STATE_MANAGEMENT");}break;
+    case 0x23:{result = s("METADIRECTORY");}break;
+    case 0x24:{result = s("WINDOWSUPDATE");}break;
+    case 0x25:{result = s("DIRECTORYSERVICE");}break;
+    case 0x26:{result = s("GRAPHICS");}break;
+    case 0x27:{result = s("SHELL|NAP");}break;
+    case 0x28:{result = s("TPM_SERVICES");}break;
+    case 0x29:{result = s("TPM_SOFTWARE");}break;
+    case 0x2A:{result = s("UI");}break;
+    case 0x2B:{result = s("XAML");}break;
+    case 0x2C:{result = s("ACTION_QUEUE");}break;
+    case 0x30:{result = s("WINDOWS_SETUP|PLA");}break;
+    case 0x31:{result = s("FVE");}break;
+    case 0x32:{result = s("FWP");}break;
+    case 0x33:{result = s("WINRM");}break;
+    case 0x34:{result = s("NDIS");}break;
+    case 0x35:{result = s("USERMODE_HYPERVISOR");}break;
+    case 0x36:{result = s("CMI");}break;
+    case 0x37:{result = s("USERMODE_VIRTUALIZATION");}break;
+    case 0x38:{result = s("USERMODE_VOLMGR");}break;
+    case 0x39:{result = s("BCD");}break;
+    case 0x3A:{result = s("USERMODE_VHD");}break;
+    case 0x3C:{result = s("SDIAG");}break;
+    case 0x3D:{result = s("WINPE|WEBSERVICES");}break;
+    case 0x3E:{result = s("WPN");}break;
+    case 0x3F:{result = s("WINDOWS_STORE");}break;
+    case 0x40:{result = s("INPUT");}break;
+    case 0x42:{result = s("EAP");}break;
+    case 0x50:{result = s("WINDOWS_DEFENDER");}break;
+    case 0x51:{result = s("OPC");}break;
+    case 0x52:{result = s("XPS");}break;
+    case 0x53:{result = s("RAS");}break;
+    case 0x54:{result = s("POWERSHELL|MBN");}break;
+    case 0x55:{result = s("EAS");}break;
+    case 0x62:{result = s("P2P_INT");}break;
+    case 0x63:{result = s("P2P");}break;
+    case 0x64:{result = s("DAF");}break;
+    case 0x65:{result = s("BLUETOOTH_ATT");}break;
+    case 0x66:{result = s("AUDIO");}break;
+    case 0x6D:{result = s("VISUALCPP");}break;
+    case 0x70:{result = s("SCRIPT");}break;
+    case 0x71:{result = s("PARSE");}break;
+    case 0x78:{result = s("BLB");}break;
+    case 0x79:{result = s("BLB_CLI");}break;
+    case 0x7A:{result = s("WSBAPP");}break;
+    case 0x80:{result = s("BLBUI");}break;
+    case 0x81:{result = s("USN");}break;
+    case 0x82:{result = s("USERMODE_VOLSNAP");}break;
+    case 0x83:{result = s("TIERING");}break;
+    case 0x85:{result = s("WSB_ONLINE");}break;
+    case 0x86:{result = s("ONLINE_ID");}break;
+    case 0x99:{result = s("DLS");}break;
+    case 0xA0:{result = s("SOS");}break;
+    case 0xB0:{result = s("DEBUGGERS");}break;
+    case 0xE7:{result = s("USERMODE_SPACES");}break;
+    case 0x100:{result = s("DMSERVER|RESTORE|SPP");}break;
+    case 0x101:{result = s("DEPLOYMENT_SERVICES_SERVER");}break;
+    case 0x102:{result = s("DEPLOYMENT_SERVICES_IMAGING");}break;
+    case 0x103:{result = s("DEPLOYMENT_SERVICES_MANAGEMENT");}break;
+    case 0x104:{result = s("DEPLOYMENT_SERVICES_UTIL");}break;
+    case 0x105:{result = s("DEPLOYMENT_SERVICES_BINLSVC");}break;
+    case 0x107:{result = s("DEPLOYMENT_SERVICES_PXE");}break;
+    case 0x108:{result = s("DEPLOYMENT_SERVICES_TFTP");}break;
+    case 0x110:{result = s("DEPLOYMENT_SERVICES_TRANSPORT_MANAGEMENT");}break;
+    case 0x116:{result = s("DEPLOYMENT_SERVICES_DRIVER_PROVISIONING");}break;
+    case 0x121:{result = s("DEPLOYMENT_SERVICES_MULTICAST_SERVER");}break;
+    case 0x122:{result = s("DEPLOYMENT_SERVICES_MULTICAST_CLIENT");}break;
+    case 0x125:{result = s("DEPLOYMENT_SERVICES_CONTENT_PROVIDER");}break;
+    case 0x131:{result = s("LINGUISTIC_SERVICES");}break;
+    case 0x375:{result = s("WEB");}break;
+    case 0x376:{result = s("WEB_SOCKET");}break;
+    case 0x446:{result = s("AUDIOSTREAMING");}break;
+    case 0x600:{result = s("ACCELERATOR");}break;
+    case 0x701:{result = s("MOBILE");}break;
+    case 0x7CC:{result = s("WMAAECMA");}break;
+    case 0x801:{result = s("WEP");}break;
+    case 0x802:{result = s("SYNCENGINE");}break;
+    case 0x878:{result = s("DIRECTMUSIC");}break;
+    case 0x879:{result = s("DIRECT3D10");}break;
+    case 0x87A:{result = s("DXGI");}break;
+    case 0x87B:{result = s("DXGI_DDI");}break;
+    case 0x87C:{result = s("DIRECT3D11");}break;
+    case 0x888:{result = s("LEAP");}break;
+    case 0x889:{result = s("AUDCLNT");}break;
+    case 0x898:{result = s("WINCODEC_DWRITE_DWM");}break;
+    case 0x899:{result = s("DIRECT2D");}break;
+    case 0x900:{result = s("DEFRAG");}break;
+    case 0x901:{result = s("USERMODE_SDBUS");}break;
+    case 0x902:{result = s("JSCRIPT");}break;
+    case 0xA01:{result = s("PIDGENX");}break;
+  }
+  return result;
+}
+
+internal String8
+e2_string_from_hresult_code(U32 code)
+{
+  String8 result = {0};
+  switch(code)
+  {
+    default:{}break;
+    case 0x00000000: {result = s("S_OK: Operation successful");}break;
+    case 0x00000001: {result = s("S_FALSE: Operation successful but returned no results");}break;
+    case 0x80004004: {result = s("E_ABORT: Operation aborted");}break;
+    case 0x80004005: {result = s("E_FAIL: Unspecified failure");}break;
+    case 0x80004002: {result = s("E_NOINTERFACE: No such interface supported");}break;
+    case 0x80004001: {result = s("E_NOTIMPL: Not implemented");}break;
+    case 0x80004003: {result = s("E_POINTER: Pointer that is not valid");}break;
+    case 0x8000FFFF: {result = s("E_UNEXPECTED: Unexpected failure");}break;
+    case 0x80070005: {result = s("E_ACCESSDENIED: General access denied error");}break;
+    case 0x80070006: {result = s("E_HANDLE: Handle that is not valid");}break;
+    case 0x80070057: {result = s("E_INVALIDARG: One or more arguments are not valid");}break;
+    case 0x8007000E: {result = s("E_OUTOFMEMORY: Failed to allocate necessary memory");}break;
+  }
+  return result;
+}
+
+internal String8
+e2_string_from_simple_type_val(Arena *arena, E2_TypeKey type_key, E2_Val val, E2_StringParams *params)
+{
+  String8 result = {0};
+  E2_TypeKind type_kind = e2_type_kind_from_key(type_key);
+  {
+    S64 s64 = 0;
+    U64 u64 = 0;
+    F64 f64 = 0;
+    switch(type_kind)
+    {
+      default:{}break;
+      
+      case E2_TypeKind_Handle:
+      {
+        result = str8_from_u64(arena, val.u64, params->radix, params->min_digits, 0);
+      }break;
+      
+      case E2_TypeKind_HResult:
+      {
+        if(params->flags & E2_StringFlag_ReadOnly)
+        {
+          Temp scratch = scratch_begin(&arena, 1);
+          U32 hresult_value = val.u32;
+          U32 is_error   = !!(hresult_value & (1ull<<31));
+          U32 error_code = (hresult_value);
+          U32 facility   = (hresult_value & 0x7ff0000) >> 16;
+          String8 value_string = str8_from_s64(scratch.arena, val.u64, params->radix, params->min_digits, 0);
+          String8 facility_string = e2_string_from_hresult_facility_code(facility);
+          String8 error_string = e2_string_from_hresult_code(error_code);
+          result = str8f(arena, "%S%s%s%S%s%s%S%s",
+                         error_string,
+                         error_string.size != 0 ? " " : "",
+                         facility_string.size != 0 ? "[" : "",
+                         facility_string,
+                         facility_string.size != 0 ? "] ": "",
+                         error_string.size != 0 ? "(" : "",
+                         value_string,
+                         error_string.size != 0 ? ")" : "");
+          scratch_end(scratch);
+        }
+        else
+        {
+          result = str8_from_s64(arena, val.u64, params->radix, params->min_digits, 0);
+        }
+      }break;
+      
+      case E2_TypeKind_Char8:
+      case E2_TypeKind_Char16:
+      case E2_TypeKind_Char32:
+      case E2_TypeKind_UChar8:
+      case E2_TypeKind_UChar16:
+      case E2_TypeKind_UChar32:
+      {
+        B32 type_is_unsigned = (E2_TypeKind_UChar8 <= type_kind && type_kind <= E2_TypeKind_UChar32);
+        String8 char_str = {0};
+        if(!(params->flags & E2_StringFlag_DisableChars))
+        {
+          char_str = e2_string_from_ascii_value(arena, val.s64);
+        }
+        if(char_str.size != 0)
+        {
+          if(params->flags & E2_StringFlag_ReadOnly)
+          {
+            String8 imm_string = (type_is_unsigned
+                                  ? str8_from_u64(arena, val.u64, params->radix, params->min_digits, 0)
+                                  : str8_from_s64(arena, val.s64, params->radix, params->min_digits, 0));
+            result = str8f(arena, "'%S' (%S)", char_str, imm_string);
+          }
+          else
+          {
+            result = str8f(arena, "'%S'", char_str);
+          }
+        }
+        else
+        {
+          result = (type_is_unsigned
+                    ? str8_from_u64(arena, val.u64, params->radix, params->min_digits, 0)
+                    : str8_from_s64(arena, val.s64, params->radix, params->min_digits, 0));
+        }
+      }break;
+      
+      case E2_TypeKind_S8:  s64 = (S64)val.s8; goto sint_path;
+      case E2_TypeKind_S16: s64 = (S64)val.s16; goto sint_path;
+      case E2_TypeKind_S32: s64 = (S64)val.s32; goto sint_path;
+      case E2_TypeKind_S64: s64 = (S64)val.s64; goto sint_path;
+      sint_path:;
+      {
+        result = str8_from_s64(arena, s64, params->radix, params->min_digits, 0);
+      }break;
+      
+      case E2_TypeKind_U8:  u64 = (U64)val.u8; goto uint_path;
+      case E2_TypeKind_U16: u64 = (U64)val.u16; goto uint_path;
+      case E2_TypeKind_U32: u64 = (U64)val.u32; goto uint_path;
+      case E2_TypeKind_U64: u64 = (U64)val.u64; goto uint_path;
+      uint_path:;
+      {
+        result = str8_from_u64(arena, u64, params->radix, params->min_digits, 0);
+      }break;
+      
+      case E2_TypeKind_S128:
+      case E2_TypeKind_S256:
+      case E2_TypeKind_S512:
+      {
+        // TODO(rjf): @eval2
+      }break;
+      
+      case E2_TypeKind_U128:
+      case E2_TypeKind_U256:
+      case E2_TypeKind_U512:
+      {
+        // TODO(rjf): @eval2
+      }break;
+      
+      case E2_TypeKind_F32:{f64 = (F64)val.f32;}goto f64_path;
+      case E2_TypeKind_F64:{f64 = val.f64;}goto f64_path;
+      f64_path:;
+      {
+        result = str8f(arena, "%.*f", params->min_digits ? params->min_digits : 16, f64);
+        U64 num_to_chop = 0;
+        for(U64 num_trimmed = 0; num_trimmed < result.size; num_trimmed += 1)
+        {
+          if(result.str[result.size - 1 - num_trimmed] != '0')
+          {
+            if(result.str[result.size - 1 - num_trimmed] == '.' && num_to_chop > 0)
+            {
+              num_to_chop -= 1;
+            }
+            break;
+          }
+          num_to_chop += 1;
+        }
+        result = str8_chop(result, num_to_chop);
+      }break;
+      
+      case E2_TypeKind_Bool:{result = str8f(arena, "%s", val.u64 ? "true" : "false");}break;
+      case E2_TypeKind_Ptr: {result = str8f(arena, "0x%I64x", val.u64);}break;
+      case E2_TypeKind_LRef:{result = str8f(arena, "0x%I64x", val.u64);}break;
+      case E2_TypeKind_RRef:{result = str8f(arena, "0x%I64x", val.u64);}break;
+      case E2_TypeKind_Function:{result = str8f(arena, "0x%I64x", val.u64);}break;
+    }
+  }
+  return result;
+}
+
+internal E2_Stringify
+e2_stringify_from_type_val(Arena *arena, E2_StringifyState *state, E2_StringParams *string_params, U64 id, E2_TypeKey next_type_key, E2_Val next_val)
+{
+  E2_Stringify result = {E2_StringifyStatus_Good};
+  
+  //- rjf: prepare initial task
+  if(state->top_task == 0)
+  {
+    state->top_task = push_array(arena, E2_StringifyTask, 1);
+    state->top_task->id = id;
+    state->top_task->type_key = next_type_key;
+    state->top_task->val = next_val;
+  }
+  
+  //- rjf: generate next string / push new task
+  B32 is_task_done = 0;
+  if(state->top_task != 0)
+  {
+    E2_TypeKey type_key = state->top_task->type_key;
+    E2_TypeKind type_kind = e2_type_kind_from_key(type_key);
+    E2_Val val = state->top_task->val;
+    switch(type_kind)
+    {
+      //////////////////////////
+      //- rjf: default - leaf cases
+      //
+      default:
+      {
+        result.string = e2_string_from_simple_type_val(arena, type_key, val, string_params);
+        is_task_done = 1;
+      }break;
+      
+      //////////////////////////
+      //- rjf: set expansions
+      //
+      case E2_TypeKind_Set:
+      case E2_TypeKind_Struct:
+      case E2_TypeKind_Class:
+      case E2_TypeKind_Union:
+      case E2_TypeKind_Array:
+      {
+        // rjf: start expansion
+        if(state->top_task->last_child_num == 0)
+        {
+          state->top_task->last_child_num += 1;
+          result.status     = E2_StringifyStatus_ExpandAccess;
+          result.id         = state->top_task->id;
+          result.type_key   = type_key;
+          result.val        = val;
+          result.expand_num = state->top_task->last_child_num;
+          result.string     = (type_kind == E2_TypeKind_Array ? s("[") : s("{"));
+        }
+        
+        // rjf: requested expansion from caller, nonzero type? -> push new expansion
+        else if(state->caller_request_count > 0 && !e2_type_key_match(e2_type_key_zero(), next_type_key))
+        {
+          if(state->top_task->last_child_num > 1)
+          {
+            result.string = s(", ");
+          }
+          state->caller_request_count = 0;
+          E2_StringifyTask *t = state->free_task;
+          if(t != 0)
+          {
+            SLLStackPop(state->free_task);
+          }
+          else
+          {
+            t = push_array(arena, E2_StringifyTask, 1);
+          }
+          SLLStackPush(state->top_task, t);
+          t->id       = id;
+          t->type_key = next_type_key;
+          t->val      = next_val;
+          t->last_child_num = 0;
+        }
+        
+        // rjf: requested expansion, but got a zero type? -> set is done
+        else if(state->caller_request_count > 0)
+        {
+          result.string = (type_kind == E2_TypeKind_Array ? s("]") : s("}"));
+          is_task_done = 1;
+        }
+      }break;
+      
+    }
+  }
+  
+  //- rjf: task is done -> pop
+  if(is_task_done)
+  {
+    E2_StringifyTask *t = state->top_task;
+    SLLStackPop(state->top_task);
+    SLLStackPush(state->free_task, t);
+    if(state->top_task != 0)
+    {
+      state->top_task->last_child_num += 1;
+      result.status     = E2_StringifyStatus_ExpandAccess;
+      result.id         = state->top_task->id;
+      result.type_key   = state->top_task->type_key;
+      result.val        = state->top_task->val;
+      result.expand_num = state->top_task->last_child_num;
+    }
+  }
+  
+  //- rjf: count caller requests
+  if(e2_stringify_status_is_caller_request(result.status))
+  {
+    state->caller_request_count += 1;
+  }
+  
+  //- rjf: good status - if we're still working on a task, keep asking for more
+  if(result.status == E2_StringifyStatus_Good && state->top_task != 0)
+  {
+    result.status = E2_StringifyStatus_NextString;
+  }
+  
+  return result;
 }

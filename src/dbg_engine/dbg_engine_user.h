@@ -101,33 +101,6 @@ struct D_CmdList
 ////////////////////////////////
 //~ rjf: Main State Caches
 
-//- rjf: per-run tls-base-vaddr cache
-
-typedef struct D_RunTLSBaseCacheNode D_RunTLSBaseCacheNode;
-struct D_RunTLSBaseCacheNode
-{
-  D_RunTLSBaseCacheNode *hash_next;
-  D_Handle process;
-  U64 root_vaddr;
-  U64 rip_vaddr;
-  U64 tls_base_vaddr;
-};
-
-typedef struct D_RunTLSBaseCacheSlot D_RunTLSBaseCacheSlot;
-struct D_RunTLSBaseCacheSlot
-{
-  D_RunTLSBaseCacheNode *first;
-  D_RunTLSBaseCacheNode *last;
-};
-
-typedef struct D_RunTLSBaseCache D_RunTLSBaseCache;
-struct D_RunTLSBaseCache
-{
-  Arena *arena;
-  U64 slots_count;
-  D_RunTLSBaseCacheSlot *slots;
-};
-
 //- rjf: per-run locals cache
 
 typedef struct D_RunLocalsCacheNode D_RunLocalsCacheNode;
@@ -193,7 +166,7 @@ struct D_Msg
   D_MsgID msg_id;
   D_Handle entity;
   D_Handle parent;
-  U32 entity_id;
+  U64 os_id;
   U32 exit_code;
   B32 env_inherit;
   B32 debug_subprocesses;
@@ -321,7 +294,7 @@ struct D_Event
   D_Handle parent;
   Arch arch;
   U64 u64_code;
-  U32 entity_id;
+  U64 os_id;
   Rng1U64 vaddr_rng;
   U64 rip_vaddr;
   U64 stack_base;
@@ -369,10 +342,6 @@ struct D_UserState
   C_Root output_log_root;
   
   // rjf: per-run caches
-  U64 tls_base_cache_reggen_idx;
-  U64 tls_base_cache_memgen_idx;
-  D_RunTLSBaseCache tls_base_caches[2];
-  U64 tls_base_cache_gen;
   U64 locals_cache_reggen_idx;
   D_RunLocalsCache locals_caches[2];
   U64 locals_cache_gen;
@@ -491,8 +460,9 @@ internal U64 d_stop_count(void);
 internal DI_KeyList d_push_active_dbgi_key_list(Arena *arena);
 
 //- rjf: per-run caches
-internal U64 d_cached_rip_from_thread(D_Entity *thread);
-internal U64 d_cached_rip_from_thread_unwind(D_Entity *thread, U64 unwind_count);
+internal U64 d_cached_ip_from_thread_frame_idx(D_Entity *thread, U64 frame_idx);
+internal U64 d_cached_cfa_from_thread_frame_idx(D_Entity *thread, U64 frame_idx);
+internal U64 d_cached_ip_from_thread_unwind(D_Entity *thread, U64 unwind_count);
 internal U64 d_cached_cfa_from_thread_unwind(D_Entity *thread, U64 unwind_count);
 internal E_String2NumMap *d_cached_locals_map_from_dbgi_key_voff(DI_Key dbgi_key, U64 voff);
 internal E_String2NumMap *d_cached_member_map_from_dbgi_key_voff(DI_Key dbgi_key, U64 voff);

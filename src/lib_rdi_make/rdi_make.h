@@ -1006,6 +1006,7 @@ typedef struct RDIM_BakeParams RDIM_BakeParams;
 struct RDIM_BakeParams
 {
   RDIM_SubsetFlags subset_flags;
+  RDI_U32 skip_scope_vmap;
   RDIM_TopLevelInfo top_level_info;
   RDIM_BinarySectionList binary_sections;
   RDIM_UnitChunkList units;
@@ -1014,6 +1015,13 @@ struct RDIM_BakeParams
   RDIM_UDTChunkList udts;
   RDIM_SrcFileChunkList src_files;
   RDIM_LineTableChunkList line_tables;
+};
+
+typedef struct RDIM_BakeParamsNode RDIM_BakeParamsNode;
+struct RDIM_BakeParamsNode
+{
+  RDIM_BakeParamsNode *next;
+  RDIM_BakeParams v;
 };
 
 //- rjf: data sections

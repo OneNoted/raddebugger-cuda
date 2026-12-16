@@ -68,6 +68,12 @@
 # error no_inline not defined for this compiler.
 #endif
 
+#if (COMPILER_CLANG || COMPILER_GCC) && ARCH_X64
+# define target_cx16 no_inline __attribute__((target("cx16")))
+#else
+# define target_cx16
+#endif
+
 ////////////////////////////////
 //~ rjf: Linkage Keyword Macros
 
@@ -252,7 +258,7 @@
 
 #if COMPILER_MSVC
 # include <intrin.h>
-# if ARCH_X64
+# if ARCH_X64 || ARCH_ARM64
 #  define ins_atomic_u128_eval_cond_assign(x,k,c) (B32)_InterlockedCompareExchange128((__int64 *)(x), ((__int64 *)&(k))[1], ((__int64 *)&(k))[0], (__int64 *)(c))
 #  define ins_atomic_u64_eval(x)                  (U64)__iso_volatile_load64((__int64*)(x))
 #  define ins_atomic_u64_inc_eval(x)              _InterlockedIncrement64((__int64 *)(x))
@@ -273,9 +279,15 @@
 #  error Atomic intrinsics not defined for this compiler / architecture combination.
 # endif
 #elif COMPILER_CLANG || COMPILER_GCC
-# include <immintrin.h>
-# include <emmintrin.h>
-#  define ins_atomic_u128_eval_cond_assign(x,k,c) (B32)__atomic_compare_exchange_n((__int128 *)(x),(__int128 *)(c),*(__int128 *)(k),0,__ATOMIC_SEQ_CST,__ATOMIC_SEQ_CST)
+# if ARCH_X64
+#  include <immintrin.h>
+#  include <emmintrin.h>
+# endif
+#  define ins_atomic_u128_eval_cond_assign(x,k,c) ({                                \
+	__int128 _e = *(__int128 *)(c);                                                   \
+	__int128 _p = __sync_val_compare_and_swap((__int128 *)(x), _e, *(__int128 *)(k)); \
+	B32 _ok = (_p == _e);                                                             \
+	if ( ! _ok) { *(__int128 *)(c) = _p; } _ok; })
 #  define ins_atomic_u64_eval(x)                  __atomic_load_n((U64 *)(x), __ATOMIC_SEQ_CST)
 #  define ins_atomic_u64_inc_eval(x)              __atomic_add_fetch((U64 *)(x), 1, __ATOMIC_SEQ_CST)
 #  define ins_atomic_u64_dec_eval(x)              __atomic_sub_fetch((U64 *)(x), 1, __ATOMIC_SEQ_CST)
@@ -450,6 +462,22 @@ C_LINKAGE void __asan_unpoison_memory_region(void const volatile *addr, size_t s
 
 #define TryRead(func__, cursor__, label__) do { U64 size__ = (func__); if (size__ == 0) { goto label__; } cursor__ += size__; } while (0)
 #define TryReadBreak(func__, cursor__)     { U64 size__ = (func__); if (size__ == 0) { break; } cursor__ += size__; }
+
+// variadic for each
+#define VA_EXPAND(...) __VA_ARGS__
+#define VA_FOREACH_1(F, X) F(X)
+#define VA_FOREACH_2(F, X, ...) F(X) VA_EXPAND(VA_FOREACH_1(F, __VA_ARGS__))
+#define VA_FOREACH_3(F, X, ...) F(X) VA_EXPAND(VA_FOREACH_2(F, __VA_ARGS__))
+#define VA_FOREACH_4(F, X, ...) F(X) VA_EXPAND(VA_FOREACH_3(F, __VA_ARGS__))
+#define VA_FOREACH_5(F, X, ...) F(X) VA_EXPAND(VA_FOREACH_4(F, __VA_ARGS__))
+#define VA_FOREACH_6(F, X, ...) F(X) VA_EXPAND(VA_FOREACH_5(F, __VA_ARGS__))
+#define VA_FOREACH_7(F, X, ...) F(X) VA_EXPAND(VA_FOREACH_6(F, __VA_ARGS__))
+#define VA_FOREACH_8(F, X, ...) F(X) VA_EXPAND(VA_FOREACH_7(F, __VA_ARGS__))
+#define VA_COUNT_(A,B,C,D,E,F,G,H,N,...) N
+#define VA_COUNT(...) VA_EXPAND(VA_COUNT_(__VA_ARGS__,8,7,6,5,4,3,2,1,0))
+#define VA_JOIN_(A,B) A##B
+#define VA_JOIN(A,B) VA_JOIN_(A,B)
+#define VA_FOREACH(F, ...) VA_EXPAND(VA_JOIN(VA_FOREACH_, VA_COUNT(__VA_ARGS__))(F, __VA_ARGS__))
 
 ////////////////////////////////
 //~ rjf: Base Types
@@ -632,14 +660,27 @@ typedef enum ExecutableImageKind
 }
 ExecutableImageKind;
 
+#define Arch_XList  \
+  X(Null,  "Null")  \
+  X(x64,   "x64")   \
+  X(x86,   "x86")   \
+  X(arm64, "arm64") \
+  X(arm32, "arm32") \
+  X(cuda,  "cuda")
+
+#define ArchAlias_XList \
+  X(x64,   "x86_64")    \
+  X(x64,   "amd64")     \
+  X(x86,   "i386")      \
+  X(x86,   "i686")      \
+  X(arm64, "aarch64")   \
+  X(arm32, "arm")
+
 typedef enum Arch
 {
-  Arch_Null,
-  Arch_x64,
-  Arch_x86,
-  Arch_arm64,
-  Arch_arm32,
-  Arch_cuda,
+#define X(name, string) Arch_##name,
+  Arch_XList
+#undef X
   Arch_COUNT,
 }
 Arch;
@@ -1018,10 +1059,17 @@ internal S64 extend_sign64(U64 x, U64 size);
 
 internal F32 inf32(void);
 internal F32 neg_inf32(void);
+internal U32 bsr64(U64 x);
 
-internal U16 bswap_u16(U16 x);
-internal U32 bswap_u32(U32 x);
-internal U64 bswap_u64(U64 x);
+#if COMPILER_MSVC
+# define bswap_u16(x) _byteswap_ushort(x)
+# define bswap_u32(x) _byteswap_ulong(x)
+# define bswap_u64(x) _byteswap_uint64(x)
+#else
+# define bswap_u16(x) __builtin_bswap16(x)
+# define bswap_u32(x) __builtin_bswap32(x)
+# define bswap_u64(x) __builtin_bswap64(x)
+#endif
 
 #if ARCH_LITTLE_ENDIAN
 # define from_be_u16(x) bswap_u16(x)
@@ -1082,8 +1130,6 @@ internal U64 byte_size_from_arch(Arch arch);
 internal U64 max_ops_per_instruction_from_arch(Arch arch);
 internal U64 min_instruction_size_from_arch(Arch arch);
 internal U64 max_instruction_size_from_arch(Arch arch);
-internal U64 max_threads_per_step_from_arch(Arch arch);
-internal U64 fixed_stack_frame_size_from_arch(Arch arch);
 
 ////////////////////////////////
 //~ rjf: Time Functions

@@ -110,14 +110,38 @@ typedef struct D2R_CommonAttribs
 typedef struct D2R_NameNode D2R_NameNode;
 struct D2R_NameNode
 {
-  D2R_NameNode   *next;
-  D2R_NameNode   *parent;
-  U64             info_off;
-  U64             ref_offs[3]; // origin/specification in attribute order, then namespace extension
-  String8         name;
-  RDIM_Namespace *ns;
-  RDIM_Symbol    *symbol;
+  D2R_NameNode    *next;
+  D2R_NameNode    *parent;
+  U64              info_off;
+  U64              ref_offs[3]; // origin/specification in attribute order, then namespace extension
+  String8          name;
+  String8          qualified_prefix; // cached "ns::Class" prefix for inline origin qualification
+  B32              qualified_prefix_computed;
+  RDIM_Namespace  *ns;
+  RDIM_Symbol     *symbol;
 };
+
+typedef struct D2R_InlineNameRef
+{
+  RDIM_InlineSite *inline_site;
+  U64              ref_off;
+} D2R_InlineNameRef;
+
+typedef struct D2R_InlineNameRefChunk D2R_InlineNameRefChunk;
+struct D2R_InlineNameRefChunk
+{
+  D2R_InlineNameRefChunk *next;
+  D2R_InlineNameRef      *v;
+  U64                     count;
+  U64                     cap;
+};
+
+typedef struct D2R_InlineNameRefList
+{
+  D2R_InlineNameRefChunk *first;
+  D2R_InlineNameRefChunk *last;
+  U64                     total_count;
+} D2R_InlineNameRefList;
 
 ////////////////////////////////
 //~ rjf: Conversion Stage Inputs (New)
@@ -136,6 +160,7 @@ struct D2R_ConvertParams
   B32 deterministic;
   B32 skip_exe_hash;
   B32 single_symbol_name; // keep linkage only when the primary name is empty
+  B32 fold_inlined_lines; // map inlined line rows to the outermost call-site
 };
 
 ////////////////////////////////

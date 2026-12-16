@@ -7,7 +7,7 @@
 internal U64
 d_hash_from_handle(D_Handle handle)
 {
-  U64 buf[] = {handle.server_id, handle.controller_kind, handle.entity_id};
+  U64 buf[] = {handle.server_id, handle.controller_kind, handle.control_id};
   U64 hash = u64_hash_from_str8(str8_struct(&handle));
   return hash;
 }
@@ -183,7 +183,7 @@ d_handle_array_from_list(Arena  *arena, D_HandleList *src)
 internal String8
 d_string_from_handle(Arena *arena, D_Handle handle)
 {
-  String8 result = str8f(arena, "$%x$%x$%I64x", handle.server_id, handle.controller_kind, handle.entity_id);
+  String8 result = str8f(arena, "$%x$%x$%I64x", handle.server_id, handle.controller_kind, handle.control_id);
   return result;
 }
 
@@ -199,10 +199,10 @@ d_handle_from_string(String8 string)
     {
       D_ServerID server_id = (U32)u64_from_str8(parts.first->string, 16);
       D_ControllerKind controller_kind = (U32)u64_from_str8(parts.first->next->string, 16);
-      U64 entity_id = u64_from_str8(parts.first->next->next->string, 16);
+      U64 control_id = u64_from_str8(parts.first->next->next->string, 16);
       handle.server_id = server_id;
       handle.controller_kind = controller_kind;
-      handle.entity_id = entity_id;
+      handle.control_id = control_id;
     }
     scratch_end(scratch);
   }
@@ -215,7 +215,7 @@ d_dmn_from_handle(D_Handle handle)
   DMN_Handle result = {0};
   if(handle.controller_kind == D_ControllerKind_Demon)
   {
-    result.u64[0] = handle.entity_id;
+    result.u64[0] = handle.control_id;
   }
   return result;
 }
@@ -227,7 +227,7 @@ d_handle_from_dmn(D_ServerID server_id, DMN_Handle handle)
   {
     result.server_id = server_id;
     result.controller_kind = D_ControllerKind_Demon;
-    result.entity_id = handle.u64[0];
+    result.control_id = handle.u64[0];
   }
   return result;
 }
@@ -239,7 +239,7 @@ d_dump_handle_make(D_ServerID server_id, U64 id)
   {
     result.server_id = server_id;
     result.controller_kind = D_ControllerKind_Dump;
-    result.entity_id = id;
+    result.control_id = id;
   }
   return result;
 }
@@ -386,7 +386,7 @@ d_serialized_string_from_msg_list(Arena *arena, D_MsgList *msgs)
       str8_serial_push_struct(scratch.arena, &msgs_srlzed, &msg->msg_id);
       str8_serial_push_struct(scratch.arena, &msgs_srlzed, &msg->entity);
       str8_serial_push_struct(scratch.arena, &msgs_srlzed, &msg->parent);
-      str8_serial_push_struct(scratch.arena, &msgs_srlzed, &msg->entity_id);
+      str8_serial_push_struct(scratch.arena, &msgs_srlzed, &msg->os_id);
       str8_serial_push_struct(scratch.arena, &msgs_srlzed, &msg->exit_code);
       str8_serial_push_struct(scratch.arena, &msgs_srlzed, &msg->env_inherit);
       str8_serial_push_struct(scratch.arena, &msgs_srlzed, &msg->debug_subprocesses);
@@ -495,7 +495,7 @@ d_msg_list_from_serialized_string(Arena *arena, String8 string)
       read_off += str8_deserial_read_struct(string, read_off, &msg->msg_id);
       read_off += str8_deserial_read_struct(string, read_off, &msg->entity);
       read_off += str8_deserial_read_struct(string, read_off, &msg->parent);
-      read_off += str8_deserial_read_struct(string, read_off, &msg->entity_id);
+      read_off += str8_deserial_read_struct(string, read_off, &msg->os_id);
       read_off += str8_deserial_read_struct(string, read_off, &msg->exit_code);
       read_off += str8_deserial_read_struct(string, read_off, &msg->env_inherit);
       read_off += str8_deserial_read_struct(string, read_off, &msg->debug_subprocesses);
@@ -652,7 +652,7 @@ d_serialized_string_from_event(Arena *arena, D_Event *event, U64 max)
     str8_serial_push_struct(scratch.arena, &srl, &event->parent);
     str8_serial_push_struct(scratch.arena, &srl, &event->arch);
     str8_serial_push_struct(scratch.arena, &srl, &event->u64_code);
-    str8_serial_push_struct(scratch.arena, &srl, &event->entity_id);
+    str8_serial_push_struct(scratch.arena, &srl, &event->os_id);
     str8_serial_push_struct(scratch.arena, &srl, &event->vaddr_rng);
     str8_serial_push_struct(scratch.arena, &srl, &event->rip_vaddr);
     str8_serial_push_struct(scratch.arena, &srl, &event->stack_base);
@@ -688,7 +688,7 @@ d_event_from_serialized_string(Arena *arena, String8 string)
     read_off += str8_deserial_read_struct(string, read_off, &event.parent);
     read_off += str8_deserial_read_struct(string, read_off, &event.arch);
     read_off += str8_deserial_read_struct(string, read_off, &event.u64_code);
-    read_off += str8_deserial_read_struct(string, read_off, &event.entity_id);
+    read_off += str8_deserial_read_struct(string, read_off, &event.os_id);
     read_off += str8_deserial_read_struct(string, read_off, &event.vaddr_rng);
     read_off += str8_deserial_read_struct(string, read_off, &event.rip_vaddr);
     read_off += str8_deserial_read_struct(string, read_off, &event.stack_base);
@@ -770,7 +770,6 @@ d_entity_from_handle(D_Handle handle)
     U64 hash = d_hash_from_handle(handle);
     U64 slot_idx = hash%d_entity_ctx->hash_slots_count;
     D_EntityHashSlot *slot = &d_entity_ctx->hash_slots[slot_idx];
-    D_EntityHashNode *node = 0;
     for(D_EntityHashNode *n = slot->first; n != 0; n = n->next)
     {
       if(d_handle_match(n->entity->handle, handle))
@@ -781,6 +780,44 @@ d_entity_from_handle(D_Handle handle)
     }
   }
   return entity;
+}
+
+internal D_Entity *
+d_entity_from_id(D_EntityID id)
+{
+  D_Entity *entity = &d_entity_nil;
+  {
+    U64 slot_idx = id%d_entity_ctx->id_slots_count;
+    D_EntityHashSlot *slot = &d_entity_ctx->id_slots[slot_idx];
+    for(D_EntityHashNode *n = slot->first; n != 0; n = n->next)
+    {
+      if(id == n->entity->id)
+      {
+        entity = n->entity;
+        break;
+      }
+    }
+  }
+  return entity;
+}
+
+internal D_Entity *
+d_entity_from_string_kind(String8 string, D_EntityKind kind)
+{
+  D_Entity *result = &d_entity_nil;
+  {
+    U64 hash = u64_hash_from_str8(string);
+    U64 slot_idx = hash%d_entity_ctx->string_slots_count;
+    for(D_EntityHashNode *n = d_entity_ctx->string_slots[slot_idx].first; n != 0; n = n->next)
+    {
+      if(n->entity->kind == kind && str8_match(n->entity->string, string, 0))
+      {
+        result = n->entity;
+        break;
+      }
+    }
+  }
+  return result;
 }
 
 internal D_Entity *
@@ -940,8 +977,12 @@ d_entity_ctx_rw_store_alloc(void)
   Arena *arena = arena_alloc();
   D_EntityCtxRWStore *store = push_array(arena, D_EntityCtxRWStore, 1);
   store->arena = arena;
-  store->ctx.hash_slots_count = 1024;
+  store->ctx.hash_slots_count = 4096;
   store->ctx.hash_slots = push_array(arena, D_EntityHashSlot, store->ctx.hash_slots_count);
+  store->ctx.id_slots_count = 4096;
+  store->ctx.id_slots = push_array(arena, D_EntityHashSlot, store->ctx.id_slots_count);
+  store->ctx.string_slots_count = 4096;
+  store->ctx.string_slots = push_array(arena, D_EntityHashSlot, store->ctx.string_slots_count);
   D_Entity *root = store->ctx.root = d_entity_alloc(store, &d_entity_nil, D_EntityKind_Root, Arch_Null, d_handle_zero(), 0);
   D_Entity *local_server = d_entity_alloc(store, root, D_EntityKind_Server, Arch_CURRENT, d_handle_from_server_id(D_ServerID_LocalHost), 0);
   Temp scratch = scratch_begin(0, 0);
@@ -1059,7 +1100,7 @@ d_entity_string_release(D_EntityCtxRWStore *store, String8 string)
 //- rjf: entity construction/deletion
 
 internal D_Entity *
-d_entity_alloc(D_EntityCtxRWStore *store, D_Entity *parent, D_EntityKind kind, Arch arch, D_Handle handle, U64 id)
+d_entity_alloc(D_EntityCtxRWStore *store, D_Entity *parent, D_EntityKind kind, Arch arch, D_Handle handle, U64 os_id)
 {
   D_Entity *entity = &d_entity_nil;
   {
@@ -1079,10 +1120,12 @@ d_entity_alloc(D_EntityCtxRWStore *store, D_Entity *parent, D_EntityKind kind, A
     
     // rjf: fill
     {
+      store->entity_id_gen += 1;
       entity->kind        = kind;
+      entity->id          = store->entity_id_gen;
       entity->arch        = arch;
       entity->handle      = handle;
-      entity->id          = id;
+      entity->os_id       = os_id;
       entity->parent      = parent;
       entity->next = entity->prev = entity->first = entity->last = &d_entity_nil;
       if(parent != &d_entity_nil)
@@ -1100,6 +1143,36 @@ d_entity_alloc(D_EntityCtxRWStore *store, D_Entity *parent, D_EntityKind kind, A
       for(D_EntityHashNode *n = slot->first; n != 0; n = n->next)
       {
         if(d_handle_match(n->entity->handle, handle))
+        {
+          node = n;
+          break;
+        }
+      }
+      if(node == 0)
+      {
+        node = store->hash_node_free;
+        if(node != 0)
+        {
+          SLLStackPop(store->hash_node_free);
+        }
+        else
+        {
+          node = push_array_no_zero(store->arena, D_EntityHashNode, 1);
+        }
+        MemoryZeroStruct(node);
+        DLLPushBack(slot->first, slot->last, node);
+        node->entity = entity;
+      }
+    }
+    
+    // rjf: insert into ID map
+    {
+      U64 slot_idx = entity->id%store->ctx.id_slots_count;
+      D_EntityHashSlot *slot = &store->ctx.id_slots[slot_idx];
+      D_EntityHashNode *node = 0;
+      for(D_EntityHashNode *n = slot->first; n != 0; n = n->next)
+      {
+        if(n->entity->id == entity->id)
         {
           node = n;
           break;
@@ -1180,6 +1253,22 @@ d_entity_release(D_EntityCtxRWStore *store, D_Entity *entity)
         }
       }
       
+      // rjf: remove from ID map
+      {
+        U64 slot_idx = t->e->id%store->ctx.id_slots_count;
+        D_EntityHashSlot *slot = &store->ctx.id_slots[slot_idx];
+        D_EntityHashNode *node = 0;
+        for(D_EntityHashNode *n = slot->first; n != 0; n = n->next)
+        {
+          if(n->entity->id == t->e->id)
+          {
+            DLLRemove(slot->first, slot->last, n);
+            SLLStackPush(store->hash_node_free, n);
+            break;
+          }
+        }
+      }
+      
       // rjf: dec counter
       store->ctx.entity_kind_counts[t->e->kind] -= 1;
       store->ctx.entity_kind_alloc_gens[t->e->kind] += 1;
@@ -1193,11 +1282,40 @@ d_entity_release(D_EntityCtxRWStore *store, D_Entity *entity)
 internal void
 d_entity_equip_string(D_EntityCtxRWStore *store, D_Entity *entity, String8 string)
 {
+  //- rjf: unequip old string, remove from name lookup accelerator table
   if(entity->string.size != 0)
   {
+    U64 hash = u64_hash_from_str8(entity->string);
+    U64 slot_idx = hash%store->ctx.string_slots_count;
+    for(D_EntityHashNode *n = store->ctx.string_slots[slot_idx].first; n != 0; n = n->next)
+    {
+      if(n->entity == entity)
+      {
+        DLLRemove(store->ctx.string_slots[slot_idx].first, store->ctx.string_slots[slot_idx].last, n);
+        SLLStackPush(store->hash_node_free, n);
+        break;
+      }
+    }
     d_entity_string_release(store, entity->string);
   }
-  entity->string = d_entity_string_alloc(store, string);
+  
+  //- rjf: equip new string, add to name lookup accelerator table
+  {
+    entity->string = d_entity_string_alloc(store, string);
+    U64 hash = u64_hash_from_str8(string);
+    U64 slot_idx = hash%store->ctx.string_slots_count;
+    D_EntityHashNode *n = store->hash_node_free;
+    if(n != 0)
+    {
+      SLLStackPop(store->hash_node_free);
+    }
+    else
+    {
+      n = push_array(store->arena, D_EntityHashNode, 1);
+    }
+    n->entity = entity;
+    DLLPushBack(store->ctx.string_slots[slot_idx].first, store->ctx.string_slots[slot_idx].last, n);
+  }
 }
 
 //- rjf: accelerated entity context lookups
@@ -1261,14 +1379,14 @@ d_modules_from_dbgi_key(Arena *arena, DI_Key dbgi_key)
 }
 
 internal D_Entity *
-d_process_from_id(U64 id)
+d_process_from_os_id(U64 os_id)
 {
   // TODO(rjf): @multimachine need machine ID here?
   D_Entity *process = &d_entity_nil;
   D_EntityArray processes = d_entity_array_from_kind(D_EntityKind_Process);
   for EachIndex(idx, processes.count)
   {
-    if(processes.v[idx]->id == id)
+    if(processes.v[idx]->os_id == os_id)
     {
       process = processes.v[idx];
     }
@@ -1277,14 +1395,14 @@ d_process_from_id(U64 id)
 }
 
 internal D_Entity *
-d_thread_from_id(U64 id)
+d_thread_from_os_id(U64 os_id)
 {
   // TODO(rjf): @multimachine need machine ID here?
   D_Entity *thread = &d_entity_nil;
   D_EntityArray threads = d_entity_array_from_kind(D_EntityKind_Thread);
   for EachIndex(idx, threads.count)
   {
-    if(threads.v[idx]->id == id)
+    if(threads.v[idx]->os_id == os_id)
     {
       thread = threads.v[idx];
     }
@@ -1337,7 +1455,7 @@ d_entity_store_apply_events(D_EntityCtxRWStore *store, D_EventList *list)
         D_Entity *machine = d_entity_from_handle(d_handle_from_dmn(event->entity.server_id, dmn_handle_zero()));
         if(machine != &d_entity_nil)
         {
-          D_Entity *process = d_entity_alloc(store, machine, D_EntityKind_Process, event->arch, event->entity, (U64)event->entity_id);
+          D_Entity *process = d_entity_alloc(store, machine, D_EntityKind_Process, event->arch, event->entity, event->os_id);
           process->os = event->os;
           process->src_msg_id = event->msg_id;
           d_entity_equip_string(store, process, event->string);
@@ -1352,7 +1470,7 @@ d_entity_store_apply_events(D_EntityCtxRWStore *store, D_EventList *list)
             entry = next)
         {
           next = entry->next;
-          if(entry->id == process->id &&
+          if(entry->os_id == process->os_id &&
              (entry->kind == D_EntityKind_EntryPoint || entry->kind == D_EntityKind_LaunchMsgID))
           {
             d_entity_release(store, entry);
@@ -1366,7 +1484,7 @@ d_entity_store_apply_events(D_EntityCtxRWStore *store, D_EventList *list)
         D_Entity *process = d_entity_from_handle(event->parent);
         if(process != &d_entity_nil)
         {
-          D_Entity *thread = d_entity_alloc(store, process, D_EntityKind_Thread, event->arch, event->entity, (U64)event->entity_id);
+          D_Entity *thread = d_entity_alloc(store, process, D_EntityKind_Thread, event->arch, event->entity, event->os_id);
           thread->os = process->os;
           D_Entity *first_thread = d_entity_child_from_kind(process, D_EntityKind_Thread);
           if(first_thread == thread)
@@ -1377,7 +1495,7 @@ d_entity_store_apply_events(D_EntityCtxRWStore *store, D_EventList *list)
           for EachIndex(idx, pending_thread_names.count)
           {
             D_Entity *entity = pending_thread_names.v[idx];
-            if(entity->id == event->entity_id)
+            if(entity->os_id == event->os_id)
             {
               d_entity_equip_string(store, thread, entity->string);
               d_entity_release(store, entity);
@@ -1388,7 +1506,7 @@ d_entity_store_apply_events(D_EntityCtxRWStore *store, D_EventList *list)
           for EachIndex(idx, pending_thread_colors.count)
           {
             D_Entity *entity = pending_thread_colors.v[idx];
-            if(entity->id == event->entity_id)
+            if(entity->os_id == event->os_id)
             {
               thread->rgba = entity->rgba;
               d_entity_release(store, entity);
@@ -1408,13 +1526,13 @@ d_entity_store_apply_events(D_EntityCtxRWStore *store, D_EventList *list)
       {
         D_Entity *process = d_entity_from_handle(event->parent);
         D_Entity *thread = &d_entity_nil;
-        if(event->entity_id == 0)
+        if(event->os_id == 0)
         {
           thread = d_entity_from_handle(event->entity);
         }
         else
         {
-          thread = d_thread_from_id(event->entity_id);
+          thread = d_thread_from_os_id(event->os_id);
         }
         if(thread != &d_entity_nil)
         {
@@ -1422,7 +1540,7 @@ d_entity_store_apply_events(D_EntityCtxRWStore *store, D_EventList *list)
         }
         else if(process != &d_entity_nil)
         {
-          D_Entity *pending_name = d_entity_alloc(store, process, D_EntityKind_PendingThreadName, Arch_Null, d_handle_zero(), event->entity_id);
+          D_Entity *pending_name = d_entity_alloc(store, process, D_EntityKind_PendingThreadName, Arch_Null, d_handle_zero(), event->os_id);
           d_entity_equip_string(store, pending_name, event->string);
         }
       }break;
@@ -1430,13 +1548,13 @@ d_entity_store_apply_events(D_EntityCtxRWStore *store, D_EventList *list)
       {
         D_Entity *process = d_entity_from_handle(event->parent);
         D_Entity *thread = &d_entity_nil;
-        if(event->entity_id == 0)
+        if(event->os_id == 0)
         {
           thread = d_entity_from_handle(event->entity);
         }
         else
         {
-          thread = d_thread_from_id(event->entity_id);
+          thread = d_thread_from_os_id(event->os_id);
         }
         if(thread != &d_entity_nil)
         {
@@ -1444,7 +1562,7 @@ d_entity_store_apply_events(D_EntityCtxRWStore *store, D_EventList *list)
         }
         else if(process != &d_entity_nil)
         {
-          D_Entity *pending = d_entity_alloc(store, process, D_EntityKind_PendingThreadColor, Arch_Null, d_handle_zero(), event->entity_id);
+          D_Entity *pending = d_entity_alloc(store, process, D_EntityKind_PendingThreadColor, Arch_Null, d_handle_zero(), event->os_id);
           pending->rgba = event->rgba;
         }
       }break;
@@ -1538,7 +1656,7 @@ d_entity_store_apply_events(D_EntityCtxRWStore *store, D_EventList *list)
       case D_EventKind_ServerConnect:
       {
         D_Handle handle = {0};
-        handle.server_id = event->entity_id;
+        handle.server_id = event->u64_code;
         D_Entity *server = d_entity_alloc(store, d_entity_ctx->root, D_EntityKind_Server, Arch_Null, handle, 0);
         d_entity_equip_string(store, server, event->string);
       }break;
@@ -3209,7 +3327,7 @@ d_ctrl_thread__close_dump_process(D_MsgID msg_id, D_Handle process)
     evt->kind   = D_EventKind_EndThread;
     evt->msg_id    = msg_id;
     evt->entity    = node->threads[idx].thread_handle;
-    evt->entity_id = node->threads[idx].id;
+    evt->os_id     = node->threads[idx].id;
     d_c2u_push_events(&evts);
     scratch_end(scratch);
   }
@@ -3912,7 +4030,7 @@ d_ctrl_thread__next_dmn_event(Arena *arena, DMN_CtrlCtx *ctrl_ctx, D_Msg *msg, D
           entry != &d_entity_nil;
           entry = entry->next)
       {
-        if(entry->id == event->code && entry->kind == D_EntityKind_LaunchMsgID)
+        if(entry->os_id == event->code && entry->kind == D_EntityKind_LaunchMsgID)
         {
           msg_id = entry->src_msg_id;
           d_entity_release(d_ctrl_state->ctrl_thread_entity_store, entry);
@@ -3939,7 +4057,7 @@ d_ctrl_thread__next_dmn_event(Arena *arena, DMN_CtrlCtx *ctrl_ctx, D_Msg *msg, D
       out_evt->msg_id    = msg_id;
       out_evt->entity    = d_handle_from_dmn(server_id, event->process);
       out_evt->arch      = event->arch;
-      out_evt->entity_id = event->code;
+      out_evt->os_id     = event->code;
       out_evt->os        = OperatingSystem_CURRENT; // TODO(rjf): @multimachine operating system of the remote target machine
     }break;
     
@@ -3952,7 +4070,7 @@ d_ctrl_thread__next_dmn_event(Arena *arena, DMN_CtrlCtx *ctrl_ctx, D_Msg *msg, D
       out_evt->entity     = d_handle_from_dmn(server_id, event->thread);
       out_evt->parent     = d_handle_from_dmn(server_id, event->process);
       out_evt->arch       = event->arch;
-      out_evt->entity_id  = event->code;
+      out_evt->os_id      = event->code;
       out_evt->stack_base = event->stack_pointer;
       out_evt->tls_root   = event->tls_root_vaddr;
       out_evt->rip_vaddr  = event->instruction_pointer;
@@ -4129,7 +4247,7 @@ d_ctrl_thread__next_dmn_event(Arena *arena, DMN_CtrlCtx *ctrl_ctx, D_Msg *msg, D
       out_evt1->entity     = module_handle;
       out_evt1->parent     = process_handle;
       out_evt1->arch       = event->arch;
-      out_evt1->entity_id  = event->code;
+      out_evt1->os_id      = event->code;
       out_evt1->vaddr_rng  = r1u64(event->address, event->address+event->size);
       out_evt1->rip_vaddr  = event->address;
       out_evt1->timestamp  = exe_timestamp;
@@ -4187,7 +4305,7 @@ d_ctrl_thread__next_dmn_event(Arena *arena, DMN_CtrlCtx *ctrl_ctx, D_Msg *msg, D
       out_evt->kind       = D_EventKind_EndThread;
       out_evt->msg_id     = msg->msg_id;
       out_evt->entity     = d_handle_from_dmn(server_id, event->thread);
-      out_evt->entity_id  = event->code;
+      out_evt->os_id      = event->code;
     }break;
     
     //- rjf: unload module
@@ -4246,7 +4364,7 @@ d_ctrl_thread__next_dmn_event(Arena *arena, DMN_CtrlCtx *ctrl_ctx, D_Msg *msg, D
       out_evt->entity     = d_handle_from_dmn(server_id, event->thread);
       out_evt->parent     = d_handle_from_dmn(server_id, event->process);
       out_evt->string     = event->string;
-      out_evt->entity_id  = event->code;
+      out_evt->os_id      = event->code;
     }break;
     
     //- rjf: thread color
@@ -4257,7 +4375,7 @@ d_ctrl_thread__next_dmn_event(Arena *arena, DMN_CtrlCtx *ctrl_ctx, D_Msg *msg, D
       out_evt->msg_id     = msg->msg_id;
       out_evt->entity     = d_handle_from_dmn(server_id, event->thread);
       out_evt->parent     = d_handle_from_dmn(server_id, event->process);
-      out_evt->entity_id  = event->code;
+      out_evt->os_id      = event->code;
       out_evt->rgba       = event->user_data;
     }break;
     
@@ -4761,7 +4879,7 @@ d_ctrl_thread__handle_from_addr_or_connect(String8 addr)
       d_ctrl_state->server_id_gen += 1;
       server_id = D_ServerID_LocalHost + d_ctrl_state->server_id_gen;
       evt->kind = D_EventKind_ServerConnect;
-      evt->entity_id = server_id;
+      evt->u64_code = server_id;
       evt->string = addr;
       d_c2u_push_events(&evts);
       scratch_end(scratch);
@@ -4903,7 +5021,7 @@ d_ctrl_thread__close_remote_server(DMN_CtrlCtx *ctrl_ctx, D_Msg *msg)
   D_EventList evts = {0};
   D_Event *evt = d_event_list_push(scratch.arena, &evts);
   evt->kind = D_EventKind_ServerDisconnect;
-  evt->entity_id = machine->handle.server_id;
+  evt->entity = machine->handle;
   d_c2u_push_events(&evts);
   scratch_end(scratch);
 }
@@ -5032,7 +5150,7 @@ d_ctrl_thread__attach(DMN_CtrlCtx *ctrl_ctx, D_Msg *msg)
   B32 attach_good = 0;
   if(msg->address.size == 0)
   {
-    attach_good = ds_ctrl_attach(ctrl_ctx, msg->entity_id);
+    attach_good = ds_ctrl_attach(ctrl_ctx, msg->os_id);
   }
   
   //- rjf: remote? -> attach remotely, wait for response
@@ -5040,7 +5158,7 @@ d_ctrl_thread__attach(DMN_CtrlCtx *ctrl_ctx, D_Msg *msg)
   {
     String8 address = msg->address;
     SOCK_Endpoint endpoint = sock_endpoint_from_string(address);
-    DS_Msg attach_msg = {DS_MsgKind_Attach, .pid = msg->entity_id};
+    DS_Msg attach_msg = {DS_MsgKind_Attach, .pid = msg->os_id};
     DS_Response response = d_server_msg(scratch.arena, endpoint, &attach_msg);
     attach_good = response.good;
   }
@@ -5094,7 +5212,7 @@ d_ctrl_thread__attach(DMN_CtrlCtx *ctrl_ctx, D_Msg *msg)
     event->kind       = D_EventKind_Stopped;
     event->cause      = D_EventCause_Finished;
     event->msg_id     = msg->msg_id;
-    event->entity_id = !!attach_good * msg->entity_id;
+    event->os_id      = !!attach_good * msg->os_id;
     d_c2u_push_events(&evts);
   }
   
@@ -5488,7 +5606,7 @@ d_ctrl_thread__open_crash_dump(DMN_CtrlCtx *ctrl_ctx, D_Msg *msg)
     evt->entity     = thread_handle;
     evt->parent     = process;
     evt->arch       = process_arch;
-    evt->entity_id  = dump_threads[idx].id;
+    evt->os_id      = dump_threads[idx].id;
     // TODO(rjf): evt->stack_base = ; (use thread->stack)
     // TODO(rjf): evt->tls_root   = ; (use thread->thread_context)
     if(dump_threads[idx].name.size != 0)
@@ -5499,7 +5617,7 @@ d_ctrl_thread__open_crash_dump(DMN_CtrlCtx *ctrl_ctx, D_Msg *msg)
       evt2->entity     = thread_handle;
       evt2->parent     = process;
       evt2->string     = dump_threads[idx].name;
-      evt2->entity_id  = dump_threads[idx].id;
+      evt2->os_id      = dump_threads[idx].id;
     }
   }
   
@@ -5954,7 +6072,6 @@ d_ctrl_thread__run(DMN_CtrlCtx *ctrl_ctx, D_Msg *msg)
   {
     ServerTrapListNode *next;
     D_ServerID server_id;
-    DMN_TrapChunkList user_traps;
     DMN_TrapChunkList trap_net_traps;
     DMN_TrapChunkList joined_traps;
   };
@@ -5983,18 +6100,18 @@ d_ctrl_thread__run(DMN_CtrlCtx *ctrl_ctx, D_Msg *msg)
         for(D_Entity *module = process->first; module != &d_entity_nil; module = module->next)
         {
           if(module->kind != D_EntityKind_Module) { continue; }
-          d_ctrl_thread__append_resolved_module_user_bp_traps(scratch.arena, eval_scope, process->handle, module->handle, &msg->user_bps, &trap_list_node->user_traps);
+          d_ctrl_thread__append_resolved_module_user_bp_traps(scratch.arena, eval_scope, process->handle, module->handle, &msg->user_bps, &trap_list_node->joined_traps);
         }
         
         // rjf: push process-declared breakpoins
         for(D_Entity *bp = process->first; bp != &d_entity_nil; bp = bp->next)
         {
           if(bp->kind != D_EntityKind_Breakpoint) { continue; }
-          d_ctrl_thread__append_program_defined_bp_traps(scratch.arena, bp, &trap_list_node->user_traps);
+          d_ctrl_thread__append_program_defined_bp_traps(scratch.arena, bp, &trap_list_node->joined_traps);
         }
         
         // rjf: push virtual-address user breakpoints per-process
-        d_ctrl_thread__append_resolved_process_user_bp_traps(scratch.arena, eval_scope, process->handle, &msg->user_bps, &trap_list_node->user_traps);
+        d_ctrl_thread__append_resolved_process_user_bp_traps(scratch.arena, eval_scope, process->handle, &msg->user_bps, &trap_list_node->joined_traps);
       }
     }
     d_ctrl_thread__eval_scope_end(eval_scope);
@@ -6059,7 +6176,7 @@ d_ctrl_thread__run(DMN_CtrlCtx *ctrl_ctx, D_Msg *msg)
           // rjf: not frozen? -> check if stuck & gather if so
           if(!thread_is_frozen)
           {
-            for(DMN_TrapChunkNode *n = trap_list_node->user_traps.first; n != 0; n = n->next)
+            for(DMN_TrapChunkNode *n = trap_list_node->joined_traps.first; n != 0; n = n->next)
             {
               B32 is_on_user_bp = 0;
               for(DMN_Trap *trap_ptr = n->v; trap_ptr < n->v+n->count; trap_ptr += 1)
@@ -6214,7 +6331,6 @@ d_ctrl_thread__run(DMN_CtrlCtx *ctrl_ctx, D_Msg *msg)
         {
           n->trap_net_traps = trap_net_traps;
           dmn_trap_chunk_list_concat_shallow_copy(scratch.arena, &n->joined_traps, &n->trap_net_traps);
-          dmn_trap_chunk_list_concat_shallow_copy(scratch.arena, &n->joined_traps, &n->user_traps);
           break;
         }
       }
@@ -6511,7 +6627,7 @@ d_ctrl_thread__run(DMN_CtrlCtx *ctrl_ctx, D_Msg *msg)
         {
           for(D_Entity *e = entity_ctx->root->first; e != &d_entity_nil; e = e->next)
           {
-            if(e->id == process->id)
+            if(e->os_id == process->os_id)
             {
               U32 procedure_id = 0;
               {
@@ -7993,7 +8109,7 @@ d_call_stack_artifact_create(String8 key, B32 *cancel_signal, AC_Status *status_
               dst_e->is_soloed        = src_e->is_soloed;
               dst_e->rgba             = src_e->rgba;
               dst_e->handle           = src_e->handle;
-              dst_e->id               = src_e->id;
+              dst_e->os_id            = src_e->os_id;
               dst_e->vaddr_range      = src_e->vaddr_range;
               dst_e->stack_base       = src_e->stack_base;
               dst_e->timestamp        = src_e->timestamp;

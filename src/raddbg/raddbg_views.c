@@ -561,7 +561,7 @@ rd_code_view_build(Arena *arena, RD_CodeViewState *cv, RD_CodeViewBuildFlags fla
         D_Entity *process = d_entity_ancestor_from_kind(thread, D_EntityKind_Process);
         U64 unwind_count = (thread == selected_thread) ? rd_regs()->unwind_count : 0;
         U64 inline_depth = (thread == selected_thread) ? rd_regs()->inline_depth : 0;
-        U64 rip_vaddr = d_cached_rip_from_thread_unwind(thread, unwind_count);
+        U64 rip_vaddr = d_cached_ip_from_thread_unwind(thread, unwind_count);
         U64 last_inst_on_unwound_rip_vaddr = rip_vaddr - !!unwind_count;
         D_Entity *module = d_module_from_process_vaddr(process, last_inst_on_unwound_rip_vaddr);
         D_Entity *dbg_path = d_entity_child_from_kind(module, D_EntityKind_DebugInfoPath);
@@ -678,7 +678,7 @@ rd_code_view_build(Arena *arena, RD_CodeViewState *cv, RD_CodeViewBuildFlags fla
       {
         D_Entity *thread = threads.v[idx];
         U64 unwind_count = (thread == selected_thread) ? rd_regs()->unwind_count : 0;
-        U64 rip_vaddr = d_cached_rip_from_thread_unwind(thread, unwind_count);
+        U64 rip_vaddr = d_cached_ip_from_thread_unwind(thread, unwind_count);
         if(d_entity_ancestor_from_kind(thread, D_EntityKind_Process) == process && contains_1u64(dasm_vaddr_range, rip_vaddr))
         {
           U64 rip_off = rip_vaddr - dasm_vaddr_range.min;
@@ -1324,7 +1324,7 @@ rd_watch_row_info_from_row(Arena *arena, EV_Row *row)
         if(row->eval.irtree.mode == E_Mode_Value)
         {
           D_Entity *process = d_process_from_entity(row_ctrl_entity);
-          info.module = d_module_from_process_vaddr(process, d_cached_rip_from_thread(row_ctrl_entity));
+          info.module = d_module_from_process_vaddr(process, d_cached_ip_from_thread(row_ctrl_entity->handle));
         }break;
       }
     }
@@ -2775,7 +2775,7 @@ RD_VIEW_UI_FUNCTION_DEF(disasm)
   {
     B32 is_temp_look = (dv->temp_look_vaddr != 0 && dv->temp_look_run_gen == d_run_gen());
     D_Entity *look_process = d_entity_from_handle(is_temp_look ? dv->temp_look_process : rd_regs()->process);
-    U64 look_vaddr = is_temp_look ? dv->temp_look_vaddr : d_cached_rip_from_thread_unwind(d_entity_from_handle(rd_regs()->thread), rd_regs()->unwind_count);
+    U64 look_vaddr = is_temp_look ? dv->temp_look_vaddr : d_cached_ip_from_thread_unwind(d_entity_from_handle(rd_regs()->thread), rd_regs()->unwind_count);
     D_Entity *look_module = d_module_from_process_vaddr(look_process, look_vaddr);
     switch(look_module->arch)
     {
@@ -3013,7 +3013,7 @@ RD_VIEW_UI_FUNCTION_DEF(ptx)
   //
   D_Entity *thread = d_entity_from_handle(rd_regs()->thread);
   D_Entity *process = d_entity_ancestor_from_kind(thread, D_EntityKind_Process);
-  U64 rip_vaddr = d_cached_rip_from_thread_unwind(thread, rd_regs()->unwind_count);
+  U64 rip_vaddr = d_cached_ip_from_thread_unwind(thread, rd_regs()->unwind_count);
   U64 last_inst_on_unwound_rip_vaddr = rip_vaddr - !!rd_regs()->unwind_count;
   D_Entity *module = d_module_from_process_vaddr(process, last_inst_on_unwound_rip_vaddr);
   DI_Key dbgi_key = d_dbgi_key_from_module(module);
@@ -3042,7 +3042,7 @@ RD_VIEW_UI_FUNCTION_DEF(ptx)
   //////////////////////////////
   //- jj: another thread or frame was selected, or the thread moved or was run -> snap to its line
   //
-  U64 location[] = {thread->handle.entity_id, rd_regs()->unwind_count, rip_vaddr, d_run_gen()};
+  U64 location[] = {thread->id, rd_regs()->unwind_count, rip_vaddr, d_run_gen()};
   U64 location_hash = u64_hash_from_str8(str8_array_fixed(location));
   if(line_num != 0 && location_hash != rd_view_setting_value_from_name(s("followed")).u64)
   {
@@ -3716,7 +3716,7 @@ RD_VIEW_UI_FUNCTION_DEF(memory)
       if(dim_1u64(stack_vaddr_range_in_viz) != 0)
       {
         Annotation *annotation = push_array(scratch.arena, Annotation, 1);
-        annotation->name_string = selected_thread->string.size ? selected_thread->string : push_str8f(scratch.arena, "TID: %I64u", selected_thread->id);
+        annotation->name_string = selected_thread->string.size ? selected_thread->string : str8f(scratch.arena, "TID: %I64u", selected_thread->os_id);
         annotation->txt_color = rd_color_from_ctrl_entity(selected_thread);
         annotation->vaddr_range = stack_vaddr_range;
         for(U64 vaddr = stack_vaddr_range_in_viz.min; vaddr < stack_vaddr_range_in_viz.max; vaddr += 1)
@@ -3906,7 +3906,7 @@ RD_VIEW_UI_FUNCTION_DEF(memory)
         mix_4f32(local_color, v4f32(0, 0, 0, 1), 0.6f),
         mix_4f32(local_color, v4f32(0, 0, 0, 1), 0.8f),
       };
-      U64 thread_rip_vaddr = d_cached_rip_from_thread_unwind(selected_thread, rd_regs()->unwind_count);
+      U64 thread_rip_vaddr = d_cached_ip_from_thread_unwind(selected_thread, rd_regs()->unwind_count);
       for(E_String2NumMapNode *n = e_ir_ctx->locals_map->first; n != 0; n = n->order_next)
       {
         String8 local_name = n->string;

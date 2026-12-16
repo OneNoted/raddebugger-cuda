@@ -25,7 +25,7 @@ E2_ExprParseKind;
 
 enum
 {
-  E2_EvalOp_SetCtxID = RDI_EvalOp_COUNT,
+  E2_EvalOp_SetSpaceID = RDI_EvalOp_COUNT,
   E2_EvalOp_LeafBytecode,
 };
 
@@ -96,14 +96,35 @@ typedef enum E2_InterpStatus
   
   //- rjf: caller-provided info
   E2_InterpStatus_MissedSpaceRead,
-  E2_InterpStatus_NewCtxID,
+  E2_InterpStatus_NewSpaceID,
   E2_InterpStatus_FirstCallerRequest = E2_InterpStatus_MissedSpaceRead,
-  E2_InterpStatus_LastCallerRequest = E2_InterpStatus_NewCtxID,
+  E2_InterpStatus_LastCallerRequest = E2_InterpStatus_NewSpaceID,
 }
 E2_InterpStatus;
 
 #define e2_interp_status_is_terminal(s) (E2_InterpStatus_FirstTerminal <= (s) && (s) <= E2_InterpStatus_LastTerminal)
 #define e2_interp_status_is_caller_request(s) (E2_InterpStatus_FirstCallerRequest <= (s) && (s) <= E2_InterpStatus_LastCallerRequest)
+
+////////////////////////////////
+//~ rjf: Stringification Statuses
+
+typedef enum E2_StringifyStatus
+{
+  E2_StringifyStatus_Good,
+  E2_StringifyStatus_FirstTerminal = E2_StringifyStatus_Good,
+  E2_StringifyStatus_LastTerminal = E2_StringifyStatus_Good,
+  
+  E2_StringifyStatus_NextString,
+  
+  E2_StringifyStatus_ExpandAccess,
+  E2_StringifyStatus_FirstCallerRequest = E2_StringifyStatus_ExpandAccess,
+  E2_StringifyStatus_LastCallerRequest = E2_StringifyStatus_ExpandAccess,
+}
+E2_StringifyStatus;
+
+
+#define e2_stringify_status_is_terminal(s) (E2_StringifyStatus_FirstTerminal <= (s) && (s) <= E2_StringifyStatus_LastTerminal)
+#define e2_stringify_status_is_caller_request(s) (E2_StringifyStatus_FirstCallerRequest <= (s) && (s) <= E2_StringifyStatus_LastCallerRequest)
 
 ////////////////////////////////
 //~ rjf: Type Keys
@@ -198,6 +219,8 @@ struct E2_ConsTypeMap
 ////////////////////////////////
 //~ rjf: Evaluation Values
 
+typedef U64 E2_SpaceID;
+
 typedef enum E2_Mode
 {
   E2_Mode_Type,     // no value content - just type content
@@ -229,10 +252,23 @@ struct E2_Val
   String8 string;
 };
 
+typedef struct E2_SpaceVal E2_SpaceVal;
+struct E2_SpaceVal
+{
+  E2_SpaceID space_id;
+  E2_Val val;
+};
+
+typedef struct E2_SpaceValArray E2_SpaceValArray;
+struct E2_SpaceValArray
+{
+  E2_SpaceVal *v;
+  U64 count;
+};
+
 ////////////////////////////////
 //~ rjf: Evaluation "Asset" Parameters (Debug Info / Modules)
 
-typedef U64 E2_SpaceID;
 typedef U32 E2_DbgInfoID;
 
 typedef struct E2_DbgInfo E2_DbgInfo;
@@ -253,8 +289,6 @@ struct E2_Assets
 ////////////////////////////////
 //~ rjf: Evaluation Contexts
 
-typedef U64 E2_CtxID;
-
 typedef U32 E2_CtxFlags;
 enum
 {
@@ -268,7 +302,6 @@ typedef struct E2_Ctx E2_Ctx;
 struct E2_Ctx
 {
   // rjf: base info
-  E2_CtxID id;
   E2_SpaceID space_id;
   E2_SpaceID reg_space_id;
   Arch arch;
@@ -378,7 +411,6 @@ struct E2_ParseState
   U64 last_caller_request_string_off;
   U64 caller_request_count;
   String8 last_requested_member_name;
-  B32 caller_info_completes_task;
 };
 
 typedef struct E2_Msg E2_Msg;
@@ -501,7 +533,7 @@ typedef struct E2_InterpStackValNode E2_InterpStackValNode;
 struct E2_InterpStackValNode
 {
   E2_InterpStackValNode *next;
-  E2_Val val;
+  E2_SpaceVal space_val;
 };
 
 typedef struct E2_InterpState E2_InterpState;
@@ -509,6 +541,7 @@ struct E2_InterpState
 {
   U64 bytecode_off;
   E2_Ctx selected_ctx;
+  U64 stack_val_count;
   E2_InterpStackValNode *top_val;
   E2_InterpStackValNode *free_val;
   U64 last_caller_request_bytecode_off;
@@ -519,12 +552,58 @@ typedef struct E2_Interp E2_Interp;
 struct E2_Interp
 {
   E2_InterpStatus status;
-  E2_SpaceID space_id;
   Rng1U64 missed_read_space_addr_range;
-  E2_CtxID ctx_id;
   E2_CtxFlags missing_ctx_flags;
-  E2_Val val;
+  E2_SpaceID space_id;
+  E2_SpaceValArray result;
   E2_MsgList msgs;
+};
+
+////////////////////////////////
+//~ rjf: Stringification
+
+typedef U32 E2_StringFlags;
+enum
+{
+  E2_StringFlag_ReadOnly     = (1<<0),
+  E2_StringFlag_DisableChars = (1<<1),
+};
+
+typedef struct E2_StringParams E2_StringParams;
+struct E2_StringParams
+{
+  E2_StringFlags flags;
+  U8 radix;
+  U8 min_digits;
+};
+
+typedef struct E2_StringifyTask E2_StringifyTask;
+struct E2_StringifyTask
+{
+  E2_StringifyTask *next;
+  U64 id;
+  E2_TypeKey type_key;
+  E2_Val val;
+  U64 last_child_num;
+};
+
+typedef struct E2_StringifyState E2_StringifyState;
+struct E2_StringifyState
+{
+  E2_StringifyTask *top_task;
+  E2_StringifyTask *free_task;
+  U64 caller_request_count;
+};
+
+typedef struct E2_Stringify E2_Stringify;
+struct E2_Stringify
+{
+  E2_StringifyStatus status;
+  U64 id;
+  E2_TypeKey type_key;
+  E2_Val val;
+  U64 expand_num;
+  String8 string;
 };
 
 ////////////////////////////////
@@ -536,6 +615,13 @@ read_only global E2_ConsTypeNode e2_cons_type_node_nil = {&e2_cons_type_node_nil
 read_only global E2_DbgInfo e2_dbg_info_nil = {0, {0}, &rdi_parsed_nil};
 read_only global E2_Expr e2_expr_nil = {0};
 read_only global E2_IRNode e2_irnode_nil = {0};
+read_only global E2_SpaceVal e2_space_val_nil = {0};
+
+////////////////////////////////
+//~ rjf: Basics
+
+internal String8 e2_name_from_eval_op(RDI_EvalOp op);
+internal String8 e2_raw_identifier_from_tick_escaped(Arena *arena, String8 string);
 
 ////////////////////////////////
 //~ rjf: Space -> Memory Map Helpers
@@ -595,6 +681,10 @@ internal E2_TypeKey e2_type_key_zero(void);
 internal E2_TypeKey e2_type_key_basic(E2_TypeKind kind);
 internal E2_TypeKey e2_type_key_dbgi(E2_TypeKind kind, E2_DbgInfoID dbg_info_id, U32 type_idx);
 internal E2_TypeKey e2_type_key_reg(Arch arch, ARCH_RegCode reg_code);
+
+//- rjf: size -> int type key helper
+internal E2_TypeKey e2_uint_type_key_from_byte_size(U64 size);
+internal E2_TypeKey e2_sint_type_key_from_byte_size(U64 size);
 
 //- rjf: constructed type constructor
 internal E2_TypeKey e2_type_key_cons_(E2_ConsTypeParams *params);
@@ -664,14 +754,21 @@ internal void e2_expr_push_child_front(Arena *arena, E2_Expr *parent, E2_Expr *e
 
 internal E2_IRNode *e2_irnode(Arena *arena);
 internal E2_IRNode *e2_irnode_const_u64_or_smaller(Arena *arena, U64 u);
+internal E2_IRNode *e2_irnode_const_u64(Arena *arena, U64 u);
 internal E2_IRNode *e2_irnode_const_f32(Arena *arena, F32 f32);
 internal E2_IRNode *e2_irnode_const_f64(Arena *arena, F64 f64);
+internal E2_IRNode *e2_irnode_const_string(Arena *arena, String8 string);
 internal E2_IRNode *e2_irnode_unary_op(Arena *arena, E2_TypeKey type_key, RDI_EvalOp op, E2_IRNode *operand);
 internal E2_IRNode *e2_irnode_binary_op(Arena *arena, E2_TypeKey type_key, RDI_EvalOp op, E2_IRNode *lhs, E2_IRNode *rhs);
 internal E2_IRNode *e2_irnode_resolve_to_value(Arena *arena, E2_IRNode *expr);
 internal E2_IRNode *e2_irnode_truncate(Arena *arena, E2_IRNode *expr, E2_TypeKey dst_type_key);
 internal E2_IRNode *e2_irnode_convert_if_possible(Arena *arena, E2_IRNode *expr, E2_TypeKey dst_type_key);
 internal E2_IRNode *e2_irnode_type(Arena *arena, E2_TypeKey type_key);
+internal E2_IRNode *e2_irnode_set_u64(Arena *arena, String8 set_name, U64 value);
+internal E2_IRNode *e2_irnode_set_u128(Arena *arena, String8 set_name, U128 value);
+internal E2_IRNode *e2_irnode_set_u256(Arena *arena, String8 set_name, U256 value);
+internal E2_IRNode *e2_irnode_set_string(Arena *arena, String8 set_name, String8 value);
+internal E2_IRNode *e2_irnode_set_space_id(Arena *arena, E2_SpaceID id);
 internal void e2_irnode_push_child_node(E2_IRNode *parent, E2_IRNodePtrNode *node);
 internal void e2_irnode_push_child(Arena *arena, E2_IRNode *parent, E2_IRNode *expr);
 
@@ -694,8 +791,18 @@ internal E2_Compile e2_compile_from_expr(Arena *arena, E2_CompileState *state, E
 internal String8 e2_bytecode_from_irnode(Arena *arena, E2_IRNode *irnode);
 
 ////////////////////////////////
-//~ rjf: Bytecode -> Result
+//~ rjf: Bytecode -> Value
 
 internal E2_Interp e2_interp_from_bytecode(Arena *arena, E2_InterpState *state, E2_SpaceMap *space_map, String8 bytecode);
+
+////////////////////////////////
+//~ rjf: Type / Value -> String
+
+internal String8 e2_string_from_ascii_value(Arena *arena, U8 val);
+internal String8 e2_string_from_hresult_facility_code(U32 code);
+internal String8 e2_string_from_hresult_code(U32 code);
+internal String8 e2_string_from_simple_type_val(Arena *arena, E2_TypeKey type_key, E2_Val val, E2_StringParams *params);
+
+internal E2_Stringify e2_stringify_from_type_val(Arena *arena, E2_StringifyState *state, E2_StringParams *string_params, U64 id, E2_TypeKey next_type_key, E2_Val next_val);
 
 #endif // EVAL2_H
