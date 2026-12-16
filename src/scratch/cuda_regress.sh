@@ -8,31 +8,41 @@
 # already. After every stop the harness compares the demon's mirror of the
 # device against the device itself.
 #
-# Needs an NVIDIA GPU, the CUDA toolkit (nvcc), and a driver with debugging
-# support. Every debuggee runs under a memory cap.
+# Needs an NVIDIA GPU, nvcc and a driver with debugging support. The memory
+# cap uses the systemd user session where available. Instruction offsets
+# depend on the target GPU and compiler (tested with CUDA 13.5 on RTX 5090).
 #
 #   src/scratch/cuda_regress.sh [--no-build]
 
 set -u
-cd "$(dirname "$0")/../.."
+cd "$(dirname "$0")/../.." || exit 1
 
 nvcc="${NVCC:-$(command -v nvcc || echo /opt/cuda/bin/nvcc)}"
 mem_max="${CUDA_REGRESS_MEMORY_MAX:-3G}"
 harness=(build/cuda_scratch)
 debuggee=build/mule_cuda
+work=$(mktemp -d) || exit 1
+trap 'rm -rf -- "$work"' EXIT
+
+if [[ -z "${XDG_RUNTIME_DIR:-}" && -S "/run/user/$UID/bus" ]]; then
+  export XDG_RUNTIME_DIR="/run/user/$UID"
+fi
+scope=(systemd-run --user --scope --quiet -p MemoryMax="$mem_max" -p MemorySwapMax=0)
+if ! command -v systemd-run >/dev/null; then
+  scope=(bash -c 'ulimit -v 4194304 && exec "$@"' bash)
+elif ! "${scope[@]}" true; then
+  echo "Could not start a systemd user scope for the CUDA memory cap."
+  exit 1
+fi
 
 if [[ "${1:-}" != "--no-build" ]]; then
-  ./build.sh cuda_scratch >/dev/null 2>&1 || { echo "FAILED to build cuda_scratch"; exit 1; }
+  ./build.sh cuda_scratch radbin || exit 1
   "$nvcc" -g -G -o "$debuggee" src/mule/mule_cuda.cu || { echo "FAILED to build mule_cuda"; exit 1; }
 fi
 
 run() {
-  if command -v systemd-run >/dev/null 2>&1; then
-    timeout 180 systemd-run --user --scope --quiet -p MemoryMax="$mem_max" -p MemorySwapMax=0 \
-      "${harness[@]}" --quiet --verify --verify_every_step --info "$@" 2>&1
-  else
-    (ulimit -v 4194304; timeout 180 "${harness[@]}" --quiet --verify --verify_every_step --info "$@" 2>&1)
-  fi
+  timeout 180 "${scope[@]}" "${harness[@]}" --quiet --verify --verify_every_step --info "$@" 2>&1 ||
+    echo "harness failed with status $?"
 }
 
 failures=0
@@ -40,6 +50,7 @@ check() { # check <name> <output> <pattern which must appear> [<pattern which mu
   local name="$1" output="$2" want="$3" unwanted="${4:-}"
   local status="ok"
   grep -qE "$want" <<<"$output" || status="FAILED (missing: $want)"
+  if grep -q "^harness failed" <<<"$output"; then status="FAILED (harness error or timeout)"; fi
   if [[ -n "$unwanted" ]] && grep -qE "$unwanted" <<<"$output"; then status="FAILED (found: $unwanted)"; fi
   # the mirror must agree with the device at every stop it was checked at
   if grep -qE "verify: .* [1-9][0-9]* mismatches" <<<"$output"; then status="FAILED (device mirror mismatch)"; fi
@@ -49,12 +60,23 @@ check() { # check <name> <output> <pattern which must appear> [<pattern which mu
 }
 
 #- breakpoint at kernel entry, single steps, a second hit
-out=$(run --device_bp:saxpy --steps:3 --hits:1 "$debuggee" saxpy)
+out=$(run --device_bp:saxpy --steps:3 --hits:1 --dump_elf:"$work/mule.cuda.elf" "$debuggee" saxpy)
 check "saxpy: breakpoint + single steps" "$out" "breakpoint hit #1" "FAILED|Error "
 check "saxpy: results" "$out" "^saxpy: err=0 y\[10\]=21.000000 y\[4095\]=8191.000000"
 image=$(grep -oE "image [a-z0-9_]+\.[0-9a-f]{16}\.[0-9]+\.cuda\.elf" <<<"$out")
 check "saxpy: image & its ptx stored" "$out" "${image:-no image}: ptx stored: [1-9][0-9]* lines, 0 NULs"
 check "saxpy: image deleted with its module, ptx kept" "$out" "image unloaded: image deleted, ptx kept"
+check "saxpy: thread table and partial reads" "$out" "verify: thread table: 0 mismatches"
+
+# Convert a real relocated image with one and several workers. Bytecode layout can
+# differ across worker counts, but the decoded symbols and line tables must agree.
+for workers in 1 4; do
+  build/radbin --rdi --deterministic --thread_count:"$workers" --out:"$work/mule-$workers.rdi" "$work/mule.cuda.elf" || exit 1
+  build/radbin --dump --deterministic "$work/mule-$workers.rdi" >"$work/dump-$workers" || exit 1
+done
+check "saxpy: device locals" "$(<"$work/dump-1")" "'saxpy::i'"
+check "saxpy: PTX line table" "$(<"$work/dump-1")" "language: PTX"
+cmp "$work/dump-1" "$work/dump-4" || { echo "FAILED: CUDA debug data differs across worker counts"; exit 1; }
 image=${image%.*.cuda.elf}
 out=$(harness=(env --block-signal=URG "${harness[@]}"); run --device_bp:saxpy --hits:1 "$debuggee" saxpy)
 check "blocked SIGURG: breakpoint" "$out" "breakpoint hit #1" "FAILED|Error "
@@ -101,8 +123,8 @@ check "fault: thread of the faulting warp" "$out" "block=\(4,0,0\)/\(16,1,1\).*e
 #- a debuggee which is running already: attach, break where only some warps of a block get to before
 #  a barrier, detach; attach again, break & step in a kernel which the device first runs after that,
 #  detach; then the debuggee has to finish by itself
-attach_log=$(mktemp)
-timeout 60 systemd-run --user --scope --quiet -p MemoryMax="$mem_max" -p MemorySwapMax=0 "$debuggee" spin 10 >"$attach_log" 2>&1 &
+attach_log=$work/attach.log
+timeout 60 "${scope[@]}" "$debuggee" spin 10 >"$attach_log" 2>&1 &
 for _ in $(seq 100); do grep -q "^spin: launching" "$attach_log" && break; sleep 0.1; done
 attach_pid=$(pgrep -P $!)
 out=$(run --device_bp:block_sum --device_bp_off:0xbe0 --attach:"$attach_pid")
@@ -116,7 +138,6 @@ wait $!
 out="$(echo "exit code $?"; cat "$attach_log")"
 check "attach: debuggee finishes by itself" "$out" "^exit code 0" "FAILED"
 check "attach: results" "$out" "^spin: err=0 out\[0\]=7680 out\[15\]=7680 ramp\[100\]=100"
-rm -f "$attach_log"
 
 #- everything, undisturbed
 out=$(run "$debuggee" all)

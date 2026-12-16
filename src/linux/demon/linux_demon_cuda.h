@@ -93,6 +93,7 @@ struct LNX_DMN_CudaWarp
   // jj: details which cost a request each; read on demand, once per stop
   U32 *lane_exceptions;
   CUDBGWarpResources *resources;
+  CUDA_InfoWarp *info; // entry in the sorted warp table, if built this stop
 };
 
 typedef struct LNX_DMN_CudaDevice LNX_DMN_CudaDevice;
@@ -195,7 +196,7 @@ struct LNX_DMN_CudaInfo
   CUDA_InfoHeader header;
   CUDA_InfoKernel *kernels;
   CUDA_InfoGroup *groups;
-  CUDA_InfoThread *threads;
+  U32 *thread_lane_ids; // in thread table order, expanded to CUDA_InfoThread on read
   CUDA_InfoWarp *warps;
 };
 
@@ -418,6 +419,7 @@ internal B32 lnx_dmn_cuda_write_regs(U64 lane_id, CUDA_RegBlock *new_regs);
 internal int lnx_dmn_cuda_info_run_compare(LNX_DMN_CudaInfoRun *a, LNX_DMN_CudaInfoRun *b);
 internal int lnx_dmn_cuda_info_warp_compare(CUDA_InfoWarp *a, CUDA_InfoWarp *b);
 internal LNX_DMN_CudaInfo *lnx_dmn_cuda_info_from_mirror(void);
+internal void lnx_dmn_cuda_info_read_threads(LNX_DMN_CudaInfo *info, U64 off, void *dst, U64 size);
 
 ////////////////////////////////
 //~ jj: Device Traps

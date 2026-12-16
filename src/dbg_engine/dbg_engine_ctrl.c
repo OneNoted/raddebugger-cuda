@@ -4775,7 +4775,8 @@ d_ctrl_thread__gpu_bp_conditions_pass(D_BreakpointList *user_bps, D_Entity *thre
   U64 groups_count = header_is_good ? header.group_count : 0;
   U64 groups_vaddr = cuda_info_addr_make(CUDA_InfoTable_Groups, 0);
   CUDA_InfoGroup *groups = push_array_no_zero(scratch.arena, CUDA_InfoGroup, groups_count);
-  groups_count = Min(groups_count, d_process_read(process->handle, r1u64(groups_vaddr, groups_vaddr + sizeof(CUDA_InfoGroup)*groups_count), groups)/sizeof(CUDA_InfoGroup));
+  U64 groups_read = d_process_read(process->handle, r1u64(groups_vaddr, groups_vaddr + sizeof(CUDA_InfoGroup)*groups_count), groups);
+  groups_count = Min(groups_count, groups_read/sizeof(CUDA_InfoGroup));
   
   //- jj: evaluate for each thread at the breakpoint, in table order, until one passes
   U64 threads_cap = 4096;
@@ -4790,7 +4791,8 @@ d_ctrl_thread__gpu_bp_conditions_pass(D_BreakpointList *user_bps, D_Entity *thre
     {
       U64 threads_vaddr = cuda_info_addr_make(CUDA_InfoTable_Threads, sizeof(CUDA_InfoThread)*(group->first_thread_idx + group_thread_idx));
       U64 threads_count = Min(threads_cap, group->thread_count - group_thread_idx);
-      threads_count = Min(threads_count, d_process_read(process->handle, r1u64(threads_vaddr, threads_vaddr + sizeof(CUDA_InfoThread)*threads_count), threads)/sizeof(CUDA_InfoThread));
+      U64 threads_read = d_process_read(process->handle, r1u64(threads_vaddr, threads_vaddr + sizeof(CUDA_InfoThread)*threads_count), threads);
+      threads_count = Min(threads_count, threads_read/sizeof(CUDA_InfoThread));
       for EachIndex(thread_idx, threads_count)
       {
         if(!(threads[thread_idx].flags & CUDA_InfoThreadFlag_AtBreakpoint)) { continue; }

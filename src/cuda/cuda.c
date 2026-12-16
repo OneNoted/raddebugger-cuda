@@ -127,10 +127,18 @@ cuda_dim3_from_linear_idx(U64 linear_idx, CUDA_Dim3 extent)
 {
   CUDA_Dim3 result = {0};
   U64 x = Max(extent.x, 1);
-  U64 y = Max(extent.y, 1);
-  result.x = (U32)(linear_idx % x);
-  result.y = (U32)((linear_idx / x) % y);
-  result.z = (U32)(linear_idx / (x*y));
+  if(linear_idx < x)
+  {
+    result.x = (U32)linear_idx;
+  }
+  else
+  {
+    U64 y = Max(extent.y, 1);
+    U64 row = linear_idx / x;
+    result.x = (U32)(linear_idx % x);
+    result.y = (U32)(row % y);
+    result.z = (U32)(row / y);
+  }
   return result;
 }
 

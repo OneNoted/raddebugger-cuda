@@ -214,6 +214,7 @@ lnx_dmn_cuda_stop_caches_reset(void)
     {
       lnx_dmn_cuda_state->devices[dev].warps[warp_idx].lane_exceptions = 0;
       lnx_dmn_cuda_state->devices[dev].warps[warp_idx].resources = 0;
+      lnx_dmn_cuda_state->devices[dev].warps[warp_idx].info = 0;
     }
   }
 }
@@ -631,25 +632,30 @@ lnx_dmn_cuda_info_mark_debugger_thread(U64 lane_id, B32 is_debugger_thread)
   LNX_DMN_CudaInfo *info = lnx_dmn_cuda_state->info;
   if(info != 0)
   {
-    U64 regs_vaddr = cuda_seg_addr_make(CUDA_SegKind_Regs, lane_id, 0);
-    U64 warp_regs_vaddr = cuda_seg_addr_make(CUDA_SegKind_Regs, lane_id & ~(U64)(CUDA_MAX_LANES_PER_WARP-1), 0);
-    U32 lane_bit = (1u << (lane_id & (CUDA_MAX_LANES_PER_WARP-1)));
-    for EachIndex(idx, info->header.thread_count)
+    LNX_DMN_CudaWarp *warp = lnx_dmn_cuda_warp_from_lane_id(lane_id);
+    if(warp != 0 && warp->info != 0)
     {
-      if(info->threads[idx].regs_vaddr == regs_vaddr)
+      U32 ln = cuda_lane_coords_from_id(lane_id).ln;
+      U32 group_idx = warp->info->lane_group_idxs[ln];
+      CUDA_InfoGroup *group = &info->groups[group_idx];
+      if(is_debugger_thread)
       {
-        if(is_debugger_thread) { info->threads[idx].flags |= CUDA_InfoThreadFlag_DebuggerThread; }
-        else                   { info->threads[idx].flags &= ~CUDA_InfoThreadFlag_DebuggerThread; }
-        break;
+        warp->info->debugger_thread_lanes |= (1u<<ln);
+        group->flags |= CUDA_InfoThreadFlag_DebuggerThread;
       }
-    }
-    for EachIndex(idx, info->header.warp_count)
-    {
-      if(info->warps[idx].regs_vaddr == warp_regs_vaddr)
+      else
       {
-        if(is_debugger_thread) { info->warps[idx].debugger_thread_lanes |= lane_bit; }
-        else                   { info->warps[idx].debugger_thread_lanes &= ~lane_bit; }
-        break;
+        warp->info->debugger_thread_lanes &= ~(1u<<ln);
+        group->flags &= ~CUDA_InfoThreadFlag_DebuggerThread;
+        for EachNode(t, LNX_DMN_CudaThread, lnx_dmn_cuda_state->first_thread)
+        {
+          LNX_DMN_CudaWarp *other = lnx_dmn_cuda_warp_from_lane_id(t->lane_id);
+          if(other != 0 && other->info != 0 && other->info->lane_group_idxs[cuda_lane_coords_from_id(t->lane_id).ln] == group_idx)
+          {
+            group->flags |= CUDA_InfoThreadFlag_DebuggerThread;
+            break;
+          }
+        }
       }
     }
     info->header.debugger_thread_count = lnx_dmn_cuda_state->thread_count;
@@ -1049,8 +1055,8 @@ lnx_dmn_cuda_info_from_mirror(void)
             n->v.warp_seq                = warps_count;
             n->v.lanes                   = run_lanes;
             runs_count += 1;
-            threads_count += count_bits_set32(run_lanes);
           }
+          threads_count += count_bits_set32(warp->valid_lanes);
           warps_count += 1;
         }
       }
@@ -1083,7 +1089,7 @@ lnx_dmn_cuda_info_from_mirror(void)
     LNX_DMN_CudaInfo *info = push_array(lnx_dmn_cuda_state->stop_arena, LNX_DMN_CudaInfo, 1);
     info->kernels = push_array(lnx_dmn_cuda_state->stop_arena, CUDA_InfoKernel, kernels_count);
     info->groups  = push_array(lnx_dmn_cuda_state->stop_arena, CUDA_InfoGroup, groups_count);
-    info->threads = push_array_no_zero(lnx_dmn_cuda_state->stop_arena, CUDA_InfoThread, threads_count);
+    info->thread_lane_ids = push_array_no_zero(lnx_dmn_cuda_state->stop_arena, U32, threads_count);
     info->warps   = push_array(lnx_dmn_cuda_state->stop_arena, CUDA_InfoWarp, warps_count);
     info->header.magic                 = CUDA_INFO_MAGIC;
     info->header.version               = CUDA_INFO_VERSION;
@@ -1148,16 +1154,6 @@ lnx_dmn_cuda_info_from_mirror(void)
           group->last_block_idx = warp->block_idx;
         }
         
-        // jj: which lanes of this warp are debugger threads?
-        U32 debugger_thread_lanes = 0;
-        for EachNode(t, LNX_DMN_CudaThread, lnx_dmn_cuda_state->first_thread)
-        {
-          if((t->lane_id & ~(U64)(CUDA_MAX_LANES_PER_WARP-1)) == run->warp_lane_id)
-          {
-            debugger_thread_lanes |= (1u << (t->lane_id & (CUDA_MAX_LANES_PER_WARP-1)));
-          }
-        }
-        
         // jj: the warp's own record: filled by its first run, extended by the rest
         B32 warp_is_at_breakpoint = (warp->is_broken && warp->hit_bp_handle != CUDBG_BREAKPOINT_HANDLE_INVALID);
         CUDA_InfoWarp *info_warp = &info->warps[run->warp_seq];
@@ -1169,7 +1165,6 @@ lnx_dmn_cuda_info_from_mirror(void)
           info_warp->base_thread_idx       = warp->base_thread_idx;
           info_warp->valid_lanes           = warp->valid_lanes;
           info_warp->active_lanes          = warp->active_lanes;
-          info_warp->debugger_thread_lanes = debugger_thread_lanes;
           info_warp->flags                 = warp_is_at_breakpoint ? CUDA_InfoWarpFlag_AtBreakpoint : 0;
         }
         else
@@ -1177,40 +1172,30 @@ lnx_dmn_cuda_info_from_mirror(void)
           info_warp->flags |= CUDA_InfoWarpFlag_Diverged;
         }
         
-        // jj: the run's threads
-        for(U32 ln = 0; ln < CUDBG_MAX_LANES; ln += 1)
+        // A header or map read only needs the lane order and summary flags.
+        U32 count = count_bits_set32(run->lanes);
+        group->thread_count += count;
+        kernel->thread_count += count;
+        if(warp->active_lanes & run->lanes)
         {
-          if(run->lanes & (1u<<ln))
+          group->flags |= CUDA_InfoThreadFlag_Active;
+          if(warp_is_at_breakpoint) { group->flags |= CUDA_InfoThreadFlag_AtBreakpoint; }
+        }
+        for(U32 lanes = run->lanes; lanes != 0; lanes &= lanes-1)
+        {
+          U32 ln = (U32)ctz32(lanes);
+          U64 lane_id = run->warp_lane_id|ln;
+          info->thread_lane_ids[thread_idx++] = (U32)lane_id;
+          info_warp->lane_group_idxs[ln] = (U32)(group_idx - 1);
+          if(warp->exception != CUDBG_EXCEPTION_NONE)
           {
-            U32 lane_bit = (1u<<ln);
-            U32 exception = lnx_dmn_cuda_exception_from_lane_id(run->warp_lane_id|ln);
-            CUDA_InfoThreadFlags flags = 0;
-            if(warp->active_lanes & lane_bit)                            { flags |= CUDA_InfoThreadFlag_Active; }
-            if(warp_is_at_breakpoint && (warp->active_lanes & lane_bit)) { flags |= CUDA_InfoThreadFlag_AtBreakpoint; }
-            if(exception != CUDBG_EXCEPTION_NONE)                        { flags |= CUDA_InfoThreadFlag_HasException; }
-            if(debugger_thread_lanes & lane_bit)                         { flags |= CUDA_InfoThreadFlag_DebuggerThread; }
-            CUDA_InfoThread *thread = &info->threads[thread_idx];
-            thread_idx += 1;
-            thread->regs_vaddr = cuda_seg_addr_make(CUDA_SegKind_Regs, run->warp_lane_id|ln, 0);
-            thread->vaddr      = warp->pcs[ln];
-            thread->grid_id    = warp->grid_id;
-            thread->kernel_idx = kernel_idx - 1;
-            thread->block_idx  = warp->block_idx;
-            thread->thread_idx = lnx_dmn_cuda_thread_idx_from_warp_lane(warp, grid, ln);
-            thread->flags      = flags;
-            thread->exception  = exception & ~CUDA_EXCEPTION_FLAG_WARP_WIDE;
-            info_warp->lane_group_idxs[ln] = (U32)(group_idx - 1);
-            group->thread_count += 1;
-            group->flags |= flags;
-            kernel->thread_count += 1;
+            U32 exception = lnx_dmn_cuda_exception_from_lane_id(lane_id);
             if(exception != CUDBG_EXCEPTION_NONE)
             {
-              info_warp->exception_lanes |= lane_bit;
-            }
-            if(exception != CUDBG_EXCEPTION_NONE && group->exception == CUDBG_EXCEPTION_NONE)
-            {
-              group->exception = exception & ~CUDA_EXCEPTION_FLAG_WARP_WIDE;
+              info_warp->exception_lanes |= (1u<<ln);
+              group->flags |= CUDA_InfoThreadFlag_HasException;
               kernel->flags |= CUDA_InfoKernelFlag_HasException;
+              if(group->exception == CUDBG_EXCEPTION_NONE) { group->exception = exception & ~CUDA_EXCEPTION_FLAG_WARP_WIDE; }
             }
           }
         }
@@ -1222,6 +1207,10 @@ lnx_dmn_cuda_info_from_mirror(void)
     for EachIndex(warp_idx, warps_count)
     {
       CUDA_InfoWarp *warp = &info->warps[warp_idx];
+      CUDA_SegAddr addr = {0};
+      cuda_seg_addr_unpack(warp->regs_vaddr, &addr);
+      CUDA_LaneCoords coords = cuda_lane_coords_from_id(addr.slot);
+      lnx_dmn_cuda_warp_from_coords(coords.dev, coords.sm, coords.wp)->info = warp;
       CUDA_InfoKernel *kernel = &info->kernels[warp->kernel_idx];
       if(kernel->warp_count == 0)
       {
@@ -1231,9 +1220,60 @@ lnx_dmn_cuda_info_from_mirror(void)
       kernel->warp_count += 1;
     }
     lnx_dmn_cuda_state->info = info;
+    for EachNode(t, LNX_DMN_CudaThread, lnx_dmn_cuda_state->first_thread)
+    {
+      lnx_dmn_cuda_info_mark_debugger_thread(t->lane_id, 1);
+    }
     scratch_end(scratch);
   }
   return lnx_dmn_cuda_state->info;
+}
+
+// The memory cache can request any byte range, including parts of the first and last records.
+internal void
+lnx_dmn_cuda_info_read_threads(LNX_DMN_CudaInfo *info, U64 off, void *dst, U64 size)
+{
+  U64 idx = off/sizeof(CUDA_InfoThread);
+  U64 skip = off%sizeof(CUDA_InfoThread);
+  for(U64 copied = 0; copied < size; idx += 1, skip = 0)
+  {
+    U32 lane_id = info->thread_lane_ids[idx];
+    U32 ln = cuda_lane_coords_from_id(lane_id).ln;
+    U32 lane_bit = 1u<<ln;
+    LNX_DMN_CudaWarp *warp = lnx_dmn_cuda_warp_from_lane_id(lane_id);
+    CUDA_InfoWarp *w = warp->info;
+    CUDA_Dim3 block_dim = info->kernels[w->kernel_idx].block_dim;
+    U64 base = cuda_linear_idx_from_dim3(w->base_thread_idx, block_dim);
+    CUDA_InfoThread thread = {0};
+    thread.regs_vaddr = cuda_regs_vaddr_from_warp_ln(w->regs_vaddr, ln);
+    thread.vaddr      = warp->pcs[ln];
+    thread.grid_id    = warp->grid_id;
+    thread.kernel_idx = w->kernel_idx;
+    thread.block_idx  = w->block_idx;
+    thread.thread_idx = cuda_dim3_from_linear_idx(base + ln, block_dim);
+    if(w->active_lanes & lane_bit)
+    {
+      thread.flags |= CUDA_InfoThreadFlag_Active;
+      if(w->flags & CUDA_InfoWarpFlag_AtBreakpoint) { thread.flags |= CUDA_InfoThreadFlag_AtBreakpoint; }
+    }
+    if(w->exception_lanes & lane_bit)
+    {
+      thread.flags |= CUDA_InfoThreadFlag_HasException;
+      thread.exception = warp->lane_exceptions[ln] & ~CUDA_EXCEPTION_FLAG_WARP_WIDE;
+    }
+    if(w->debugger_thread_lanes & lane_bit) { thread.flags |= CUDA_InfoThreadFlag_DebuggerThread; }
+    if(skip == 0 && size - copied >= sizeof(thread))
+    {
+      MemoryCopy((U8 *)dst + copied, &thread, sizeof(thread));
+      copied += sizeof(thread);
+    }
+    else
+    {
+      U64 n = Min(size - copied, sizeof(thread) - skip);
+      MemoryCopy((U8 *)dst + copied, (U8 *)&thread + skip, n);
+      copied += n;
+    }
+  }
 }
 
 ////////////////////////////////
@@ -2564,7 +2604,7 @@ lnx_dmn_cuda_process_read(LNX_DMN_Process *process, Rng1U64 range, void *dst, U6
     B32 is_live = (lnx_dmn_cuda_state->is_initialized && !lnx_dmn_cuda_state->is_broken);
     CUDA_SegAddr seg_addr = {0};
     B32 is_seg_addr = cuda_seg_addr_unpack(range.min, &seg_addr);
-    LNX_DMN_CudaModule *module = lnx_dmn_cuda_module_from_vaddr_range(range);
+    LNX_DMN_CudaModule *module = is_seg_addr ? 0 : lnx_dmn_cuda_module_from_vaddr_range(range);
     
     //- jj: synthetic address -> a memory segment of a lane, its register block, or a device state table
     if(is_seg_addr)
@@ -2575,6 +2615,7 @@ lnx_dmn_cuda_process_read(LNX_DMN_Process *process, Rng1U64 range, void *dst, U6
       Rng1U64 stretch = {0};
       String8 blob = {0};
       B32 has_blob = 0;
+      LNX_DMN_CudaInfo *thread_table = 0;
       switch(seg_addr.kind)
       {
         default:{}break;
@@ -2674,7 +2715,7 @@ lnx_dmn_cuda_process_read(LNX_DMN_Process *process, Rng1U64 range, void *dst, U6
             case CUDA_InfoTable_Header:  {blob = str8_struct(&info->header);}break;
             case CUDA_InfoTable_Kernels: {blob = str8_array(info->kernels, info->header.kernel_count);}break;
             case CUDA_InfoTable_Groups:  {blob = str8_array(info->groups, info->header.group_count);}break;
-            case CUDA_InfoTable_Threads: {blob = str8_array(info->threads, info->header.thread_count);}break;
+            case CUDA_InfoTable_Threads: {thread_table = info; blob.size = sizeof(CUDA_InfoThread)*info->header.thread_count;}break;
             case CUDA_InfoTable_Warps:   {blob = str8_array(info->warps, info->header.warp_count);}break;
           }
         }break;
@@ -2695,10 +2736,18 @@ lnx_dmn_cuda_process_read(LNX_DMN_Process *process, Rng1U64 range, void *dst, U6
       //- jj: register block or table -> copy; reads past its end succeed, with zeroes, up to the end of its last page (readers read whole pages)
       if(has_blob && seg_addr.off < AlignPow2(Max(blob.size, 1), KB(4)))
       {
-        String8 blob_data = str8_substr(blob, r1u64(seg_addr.off, seg_addr.off + size));
+        U64 available = blob.size - Min(seg_addr.off, blob.size);
+        U64 copy_size = Min(size, available);
         *size_out = Min(size, AlignPow2(Max(blob.size, 1), KB(4)) - seg_addr.off);
-        MemoryZero(dst, *size_out);
-        MemoryCopy(dst, blob_data.str, blob_data.size);
+        if(thread_table != 0)
+        {
+          lnx_dmn_cuda_info_read_threads(thread_table, seg_addr.off, dst, copy_size);
+        }
+        else if(copy_size != 0)
+        {
+          MemoryCopy(dst, blob.str + seg_addr.off, copy_size);
+        }
+        MemoryZero((U8 *)dst + copy_size, *size_out - copy_size);
       }
     }
     

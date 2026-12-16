@@ -484,13 +484,9 @@ entry_point(CmdLine *cmd_line)
             device_trap_active  = 1;
             str8_list_pushf(temp.arena, &out, "  -> device trap at 0x%I64x (%S+0x%I64x)\n", device_trap.vaddr, device_bp_symbol, device_bp_off);
           }
-          if(dump_elf_path.size != 0)
-          {
-            write_data_to_file_path(dump_elf_path, data_from_file_path(temp.arena, e->string));
-          }
-          
           // jj: its ptx is stored too, as text, under a name of its own
           String8 image = data_from_file_path(temp.arena, e->string);
+          if(dump_elf_path.size != 0) { write_data_to_file_path(dump_elf_path, image); }
           ELF_Bin bin = elf_bin_from_data(temp.arena, image);
           for EachIndex(shdr_idx, bin.shdrs.count)
           {
@@ -582,6 +578,7 @@ entry_point(CmdLine *cmd_line)
             U64 threads_out_of_order = 0;
             U64 threads_at_breakpoint = 0;
             U64 debugger_threads = 0;
+            U64 table_mismatches = 0;
             for EachIndex(kernel_idx, header.kernel_count)
             {
               CUDA_InfoKernel *kernel = &kernels[kernel_idx];
@@ -595,7 +592,16 @@ entry_point(CmdLine *cmd_line)
                 CUDA_InfoThread *threads = push_array(temp.arena, CUDA_InfoThread, group->thread_count);
                 U64 threads_vaddr = cuda_info_addr_make(CUDA_InfoTable_Threads, sizeof(CUDA_InfoThread)*group->first_thread_idx);
                 U64 threads_read = dmn_process_read(e->process, r1u64(threads_vaddr, threads_vaddr + sizeof(CUDA_InfoThread)*group->thread_count), threads);
-                for EachIndex(thread_idx, (threads_read != 0) ? group->thread_count : 0)
+                table_mismatches += (threads_read != sizeof(CUDA_InfoThread)*group->thread_count);
+                if(verify && threads_read >= 2*sizeof(CUDA_InfoThread))
+                {
+                  // A partial read across a record boundary must agree with the whole table.
+                  U8 part[sizeof(CUDA_InfoThread)];
+                  U64 off = sizeof(CUDA_InfoThread)-3;
+                  U64 got = dmn_process_read(e->process, r1u64(threads_vaddr + off, threads_vaddr + off + sizeof(part)), part);
+                  table_mismatches += (got != sizeof(part) || !MemoryMatch(part, (U8 *)threads + off, sizeof(part)));
+                }
+                for EachIndex(thread_idx, threads_read/sizeof(CUDA_InfoThread))
                 {
                   CUDA_InfoThread *t = &threads[thread_idx];
                   CUDA_InfoThread *prev = &threads[thread_idx ? thread_idx-1 : 0];
@@ -607,6 +613,17 @@ entry_point(CmdLine *cmd_line)
                   }
                   threads_seen += 1;
                   threads_out_of_order += !ordered;
+                  if(verify)
+                  {
+                    CUDA_SegAddr addr = {0};
+                    cuda_seg_addr_unpack(t->regs_vaddr, &addr);
+                    LNX_DMN_CudaWarp *warp = lnx_dmn_cuda_warp_from_lane_id(addr.slot);
+                    U32 ln = cuda_lane_coords_from_id(addr.slot).ln;
+                    table_mismatches += (addr.kind != CUDA_SegKind_Regs || warp == 0 || t->kernel_idx != kernel_idx ||
+                                         t->vaddr != warp->pcs[ln] || !MemoryMatchStruct(&t->block_idx, &warp->block_idx) ||
+                                         cuda_linear_idx_from_dim3(t->thread_idx, kernel->block_dim) != cuda_linear_idx_from_dim3(warp->base_thread_idx, kernel->block_dim) + ln ||
+                                         !!(t->flags & CUDA_InfoThreadFlag_Active) != !!(warp->active_lanes & (1u<<ln)));
+                  }
                   threads_at_breakpoint += !!(t->flags & CUDA_InfoThreadFlag_AtBreakpoint);
                   debugger_threads += !!(t->flags & CUDA_InfoThreadFlag_DebuggerThread);
                 }
@@ -650,6 +667,9 @@ entry_point(CmdLine *cmd_line)
                 bad_group_refs += ((warp->valid_lanes & (1u<<ln)) && (warp->lane_group_idxs[ln] >= header.group_count || groups[warp->lane_group_idxs[ln]].kernel_idx != warp->kernel_idx));
               }
             }
+            table_mismatches += (threads_seen != header.thread_count || warp_lanes != threads_seen ||
+                                 debugger_threads != header.debugger_thread_count || warp_debugger_lanes != debugger_threads);
+            str8_list_pushf(temp.arena, &out, "  verify: thread table: %I64u mismatches\n", table_mismatches);
             str8_list_pushf(temp.arena, &out, "  info: warps=%I64u (read %I64u bytes) lanes=%I64u diverged=%I64u at breakpoint=%I64u debugger-thread lanes=%I64u; %I64u out of order, %I64u bad location refs\n",
                             header.warp_count, warps_read, warp_lanes, warps_diverged, warps_at_breakpoint, warp_debugger_lanes, warps_out_of_order, bad_group_refs);
             str8_list_pushf(temp.arena, &out, "  info: walked %I64u threads in %I64u us; %I64u out of order; %I64u at a breakpoint; %I64u debugger threads\n",
