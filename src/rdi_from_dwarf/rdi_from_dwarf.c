@@ -788,47 +788,63 @@ d2r_convert(Arena *arena, D2R_ConvertParams *params)
   PTXFile **ptx_files = 0;
   U64 ptx_line_base = raw->sec[DW_SectionKind_Line].data.size;
   B32 has_unitless_lines = (raw->sec[DW_SectionKind_Info].data.size == 0 && raw->sec[DW_SectionKind_Line].data.size != 0);
-  if(lane_idx() == 0) for EachNode(n, RDIM_BinarySectionNode, binary_sections.first)
+  if(arch == Arch_cuda || has_unitless_lines)
   {
-    if(cuda_section_name_is_ptx(n->v.name))
+    // All workers share the input. Build a single expanded section set without changing the caller's data.
+    if(lane_idx() == 0)
     {
-      if(ptx_files == 0) { ptx_files = push_array(scratch.arena, PTXFile *, binary_sections.count); }
-      PTXFile *file = push_array(scratch.arena, PTXFile, 1);
-      SLLStackPush(ptx_files[u64_hash_from_str8(n->v.name)%binary_sections.count], file);
-      file->name = n->v.name;
-      file->path = cuda_ptx_path_from_image_path(arena, params->exe_name, str8_substr(params->exe_data, r1u64(n->v.foff_first, n->v.foff_opl)));
-    }
-  }
-  lane_sync_u64(&ptx_files, 0);
-  for EachNode(n, RDIM_BinarySectionNode, binary_sections.first)
-  {
-    B32 is_ptx_lines = str8_match(n->v.name, str8_lit(".nv_debug_line_sass"), 0);
-    String8 lines = str8_substr(params->exe_data, r1u64(n->v.foff_first, n->v.foff_opl));
-    if(is_ptx_lines || (has_unitless_lines && str8_match(n->v.name, str8_lit(".debug_line"), 0)))
-      for(U64 off = 0, size = 0, base = is_ptx_lines ? raw->sec[DW_SectionKind_Line].data.size : 0; off + sizeof(U32) < lines.size; off += sizeof(U32) + size)
-    {
-      str8_deserial_read(lines, off, &size, sizeof(U32), 1);
-      String8 unit_name = is_ptx_lines ? str8_lit(".nv_debug_ptx_txt") : params->exe_name;
-      if(is_ptx_lines && off == 0)
-      {
-        raw->sec[DW_SectionKind_Line].data = str8_cat(arena, raw->sec[DW_SectionKind_Line].data, lines);
-      }
+      raw = push_array(scratch.arena, DW_Raw, 1);
+      *raw = params->raw;
       U8 abbrev_table[] = {1, DW_TagKind_CompileUnit, 0, DW_AttribKind_Name, DW_FormKind_String, DW_AttribKind_StmtList, DW_FormKind_Data4, 0, 0, 0};
-      String8List unit_srl = {0};
-      str8_serial_begin(scratch.arena, &unit_srl);
-      U32 *unit_size = str8_serial_push_u32(scratch.arena, &unit_srl, 0);
-      str8_serial_push_u16(scratch.arena, &unit_srl, DW_Version_2);
-      str8_serial_push_u32(scratch.arena, &unit_srl, raw->sec[DW_SectionKind_Abbrev].data.size);
-      str8_serial_push_u8(scratch.arena, &unit_srl, arch_addr_size);
-      str8_serial_push_u8(scratch.arena, &unit_srl, abbrev_table[0]);
-      str8_serial_push_cstr(scratch.arena, &unit_srl, unit_name);
-      str8_serial_push_u32(scratch.arena, &unit_srl, base + off);
-      *unit_size = unit_srl.total_size - sizeof(*unit_size);
-      raw->sec[DW_SectionKind_Info].data   = str8_cat(arena, raw->sec[DW_SectionKind_Info].data, str8_serial_end(scratch.arena, &unit_srl));
-      raw->sec[DW_SectionKind_Abbrev].data = str8_cat(arena, raw->sec[DW_SectionKind_Abbrev].data, str8_array_fixed(abbrev_table));
+      String8List units = {0};
+      str8_serial_begin(scratch.arena, &units);
+      for EachNode(n, RDIM_BinarySectionNode, binary_sections.first)
+      {
+        B32 is_ptx_lines = str8_match(n->v.name, str8_lit(".nv_debug_line_sass"), 0);
+        String8 data = str8_substr(params->exe_data, r1u64(n->v.foff_first, n->v.foff_opl));
+        if(cuda_section_name_is_ptx(n->v.name))
+        {
+          if(ptx_files == 0) { ptx_files = push_array(scratch.arena, PTXFile *, binary_sections.count); }
+          PTXFile *file = push_array(scratch.arena, PTXFile, 1);
+          SLLStackPush(ptx_files[u64_hash_from_str8(n->v.name)%binary_sections.count], file);
+          file->name = n->v.name;
+          file->path = cuda_ptx_path_from_image_path(arena, params->exe_name, data);
+        }
+        else if(is_ptx_lines || (has_unitless_lines && str8_match(n->v.name, str8_lit(".debug_line"), 0)))
+        {
+          U64 base = is_ptx_lines ? raw->sec[DW_SectionKind_Line].data.size : 0;
+          if(is_ptx_lines)
+          {
+            raw->sec[DW_SectionKind_Line].data = str8_cat(arena, raw->sec[DW_SectionKind_Line].data, data);
+          }
+          String8 name = is_ptx_lines ? str8_lit(".nv_debug_ptx_txt") : params->exe_name;
+          Rng1U64Array programs = dw2_unit_ranges_from_data(scratch.arena, data);
+          for EachIndex(idx, programs.count)
+          {
+            if(programs.v[idx].max > data.size) { break; }
+            U64 start = units.total_size;
+            void *size_ptr = str8_serial_push_u32(scratch.arena, &units, 0);
+            str8_serial_push_u16(scratch.arena, &units, DW_Version_2);
+            str8_serial_push_u32(scratch.arena, &units, raw->sec[DW_SectionKind_Abbrev].data.size);
+            str8_serial_push_u8(scratch.arena, &units, arch_addr_size);
+            str8_serial_push_u8(scratch.arena, &units, abbrev_table[0]);
+            str8_serial_push_cstr(scratch.arena, &units, name);
+            str8_serial_push_u32(scratch.arena, &units, base + programs.v[idx].min);
+            U32 size = (U32)(units.total_size - start - sizeof(U32));
+            MemoryCopy(size_ptr, &size, sizeof(size));
+          }
+        }
+      }
+      if(units.total_size != 0)
+      {
+        raw->sec[DW_SectionKind_Info].data = str8_cat(arena, raw->sec[DW_SectionKind_Info].data, str8_serial_end(scratch.arena, &units));
+        raw->sec[DW_SectionKind_Abbrev].data = str8_cat(arena, raw->sec[DW_SectionKind_Abbrev].data, str8_array_fixed(abbrev_table));
+      }
     }
+    lane_sync_u64(&raw, 0);
+    lane_sync_u64(&ptx_files, 0);
   }
-  
+
   ////////////////////////////
   //- rjf: gather unit ranges from .debug_info, .debug_aranges
   //
@@ -3443,19 +3459,6 @@ d2r_convert(Arena *arena, D2R_ConvertParams *params)
         unit_lang = RDI_Language_PTX;
       }
       
-      //- jj: no voff ranges from the unit root tag either -> use the extents of its line table
-      else if(unit_voff_ranges.total_count == 0 && unit_line_tables[unit_idx] != 0)
-      {
-        for EachNode(seq_n, RDIM_LineSequenceNode, unit_line_tables[unit_idx]->first_seq)
-        {
-          RDIM_LineSequence *seq = &seq_n->v;
-          if(seq->line_count != 0 && seq->voffs[0] < seq->voffs[seq->line_count])
-          {
-            rdim_rng1u64_chunk_list_push(arena, &unit_voff_ranges, 256, (RDIM_Rng1U64){seq->voffs[0], seq->voffs[seq->line_count]});
-          }
-        }
-      }
-      
       //- rjf: fill top-level unit info
       {
         dst_unit->unit_name     = unit_name;
@@ -3547,18 +3550,23 @@ d2r_convert(Arena *arena, D2R_ConvertParams *params)
     
 #if defined(CUDA_H)
     //- jj: device image -> unpack register map & call frame info
-    CUDA_RegMap cuda_reg_map = {0};
+    CUDA_RegMap *cuda_reg_map = 0;
     String8 cuda_debug_frame = raw->sec[DW_SectionKind_Frame].data;
     if(arch == Arch_cuda)
     {
-      for EachNode(n, RDIM_BinarySectionNode, binary_sections.first)
+      if(lane_idx() == 0)
       {
-        if(str8_match(n->v.name, str8_lit(".nv_debug_info_reg_sass"), 0))
+        cuda_reg_map = push_array(scratch.arena, CUDA_RegMap, 1);
+        for EachNode(n, RDIM_BinarySectionNode, binary_sections.first)
         {
-          cuda_reg_map = cuda_reg_map_from_data(scratch.arena, str8_substr(params->exe_data, r1u64(n->v.foff_first, n->v.foff_opl)));
-          break;
+          if(str8_match(n->v.name, str8_lit(".nv_debug_info_reg_sass"), 0))
+          {
+            *cuda_reg_map = cuda_reg_map_from_data(scratch.arena, str8_substr(params->exe_data, r1u64(n->v.foff_first, n->v.foff_opl)));
+            break;
+          }
         }
       }
+      lane_sync_u64(&cuda_reg_map, 0);
     }
 #endif
     
@@ -5216,7 +5224,7 @@ d2r_convert(Arena *arena, D2R_ConvertParams *params)
             // jj: device procedure -> its register map; anything else inherits its parent's
             if(arch == Arch_cuda && tag.kind == DW_TagKind_SubProgram && lopc_attrib != &dw2_attrib_nil)
             {
-              n->cuda_reg_map_func = cuda_reg_map_func_from_name(&cuda_reg_map, link_name.size != 0 ? link_name : name);
+              n->cuda_reg_map_func = cuda_reg_map_func_from_name(cuda_reg_map, link_name.size != 0 ? link_name : name);
               n->cuda_func_voff = lopc_attrib->val.addr - base_vaddr;
             }
             else
@@ -5655,6 +5663,21 @@ d2r_convert(Arena *arena, D2R_ConvertParams *params)
                      vm_regs.epilogue_begin ? " epilogue_begin" : "",
                      vm_regs.end_sequence ? " end_sequence" : "");
 #endif
+            }
+          }
+        }
+
+        // A unit without explicit ranges takes its ranges from the completed source line table.
+        // PTX covers the same code as the source, so it stays out of the address map.
+        RDIM_Unit *dst_unit = unit_from_idx_map[unit_idx];
+        if(dst_unit->language != RDI_Language_PTX && dst_unit->voff_ranges.total_count == 0)
+        {
+          for EachNode(seq_n, RDIM_LineSequenceNode, dst_line_table->first_seq)
+          {
+            RDIM_LineSequence *seq = &seq_n->v;
+            if(seq->line_count != 0 && seq->voffs[0] < seq->voffs[seq->line_count])
+            {
+              rdim_rng1u64_chunk_list_push(arena, &dst_unit->voff_ranges, 256, (RDIM_Rng1U64){seq->voffs[0], seq->voffs[seq->line_count]});
             }
           }
         }

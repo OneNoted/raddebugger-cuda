@@ -141,6 +141,10 @@ Test(d2r_line_end_sequence_then_second_sequence)
   RDIM_LineSequence *second = &table->last_seq->v;
   TestCheck(d2rt_line_sequence_matches(first, str8_lit("c:/d2r/first.c"), first_voffs, first_lines, ArrayCount(first_lines)));
   TestCheck(d2rt_line_sequence_matches(second, str8_lit("c:/d2r/first.c"), second_voffs, second_lines, ArrayCount(second_lines)));
+  RDIM_Rng1U64ChunkList ranges = result.units.first->v[0].voff_ranges;
+  TestCheck(ranges.total_count == 2 && ranges.first != 0 && ranges.last != 0);
+  TestCheck(ranges.first->v[0].min == 0x10 && ranges.first->v[0].max == 0x20);
+  TestCheck(ranges.last->v[ranges.last->count-1].min == 0x50 && ranges.last->v[ranges.last->count-1].max == 0x60);
   TestCheck(first->src_file == second->src_file && first->src_file->total_line_count == 4);
   RDIM_SrcFileLineMapFragment *fragment = first->src_file->first_line_map_fragment;
   TestCheck(fragment != 0 && fragment->seq == first);
